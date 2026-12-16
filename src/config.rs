@@ -64,6 +64,8 @@ pub struct Config {
     pub close_to_tray: bool,
     /// Keep the open widget off the taskbar, leaving the tray icon as its button.
     pub hide_taskbar_button: bool,
+    /// Open minimised at launch, as the Minimise button would.
+    pub start_minimized: bool,
     /// Look for new versions at launch and once a day.
     pub check_updates: bool,
     /// The version last run, so the first run after an update can say so.
@@ -88,6 +90,7 @@ impl Default for Config {
             tray_icon: true,
             close_to_tray: false,
             hide_taskbar_button: true,
+            start_minimized: false,
             check_updates: true,
             seen_version: None,
             position: None,

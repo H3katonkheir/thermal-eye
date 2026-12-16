@@ -21,7 +21,7 @@ mod window;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::ViewportBuilder;
+use eframe::egui::{ViewportBuilder, ViewportCommand};
 
 use app::{INITIAL_HEIGHT, ThermalEye};
 use config::Config;
@@ -78,6 +78,9 @@ fn main() -> eframe::Result {
             window::round_corners(creation);
             if let Some(position) = position {
                 window::move_to(creation, position);
+            }
+            if config.start_minimized {
+                creation.egui_ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
 
             let ctx = creation.egui_ctx.clone();

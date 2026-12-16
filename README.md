@@ -33,7 +33,7 @@
   off with **Temperature in tray** in Settings. While the icon is there, the window keeps
   off the taskbar; turn **Hide taskbar button** off to give it a button too. With
   **Close to tray** on, the close button hides the window instead, and **Exit** in the
-  icon's menu quits.
+  icon's menu quits. **Start minimised** opens it out of the way at launch.
 - **Warnings at a glance:** readings turn amber or red as they near each part's limits.
   Hover over a component's ring to see where those limits are.
 - **Updates itself:** one click to install a new version.

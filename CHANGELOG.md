@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.4 (2026-12-16)
+
+- **Start minimised** in Settings, off at first, opens the window minimised:
+  to the tray icon, or to its taskbar button when it has one.
+
 ## v0.3.3 (2026-11-16)
 
 - Usage shows the current reading, like AVG, HOT and COOL, instead of the

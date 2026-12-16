@@ -353,6 +353,16 @@ fn the_tray_icon_can_be_turned_off() {
 }
 
 #[test]
+fn start_minimised_is_off_by_default_and_set_in_settings() {
+    let mut widget = Harness::new(Config::default());
+    assert!(!widget.app.config.start_minimized, "off by default");
+    widget.click(full_button(6));
+    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
+    widget.click((PAD + X_NAME + 150.0 + 46.0 + 20.0, top + row_middle(settings::MINIMIZED_ROW)));
+    assert!(widget.app.config.start_minimized);
+}
+
+#[test]
 fn close_to_tray_is_set_in_settings_and_never_strands_the_window() {
     let mut widget = Harness::new(Config::default());
     assert!(!widget.app.config.close_to_tray, "off by default");

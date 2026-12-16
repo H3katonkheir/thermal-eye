@@ -21,13 +21,14 @@ pub(super) const UNIT_ROW: usize = 1;
 pub(super) const COMPONENTS_ROW: usize = 2;
 pub(super) const COLUMNS_ROW: usize = 3;
 pub(super) const AUTOSTART_ROW: usize = 4;
-pub(super) const TRAY_ROW: usize = 5;
-pub(super) const TASKBAR_ROW: usize = 6;
-pub(super) const CLOSE_ROW: usize = 7;
-pub(super) const UPDATES_ROW: usize = 8;
-pub(super) const VERSION_ROW: usize = 9;
-pub(super) const DIAGNOSTICS_ROW: usize = 10;
-const ROWS: usize = 11;
+pub(super) const MINIMIZED_ROW: usize = 5;
+pub(super) const TRAY_ROW: usize = 6;
+pub(super) const TASKBAR_ROW: usize = 7;
+pub(super) const CLOSE_ROW: usize = 8;
+pub(super) const UPDATES_ROW: usize = 9;
+pub(super) const VERSION_ROW: usize = 10;
+pub(super) const DIAGNOSTICS_ROW: usize = 11;
+const ROWS: usize = 12;
 /// Distance from the labels to the controls.
 const CONTROLS_X: f32 = 150.0;
 const OFF_ON: [(&str, bool); 2] = [("Off", false), ("On", true)];
@@ -156,6 +157,11 @@ impl ThermalEye {
         layout.label(ui, AUTOSTART_ROW, "Start with Windows");
         if let Some(enable) = layout.choice(ui, AUTOSTART_ROW, "autostart", OFF_ON, monitor.autostart) {
             let _ = self.commands.send(Command::SetAutostart(enable));
+        }
+
+        layout.label(ui, MINIMIZED_ROW, "Start minimised");
+        if let Some(enable) = layout.choice(ui, MINIMIZED_ROW, "start-minimized", OFF_ON, self.config.start_minimized) {
+            self.config.start_minimized = enable;
         }
 
         layout.label(ui, TRAY_ROW, "Temperature in tray");

@@ -35,7 +35,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::app::ThermalEye;
 use crate::config::{self, Config};
-use crate::model::{Link, Monitor};
+use crate::model::{Kind, Link, Monitor};
 use crate::theme::{Heat, SURFACE};
 
 /// Clicks on the icon arrive as this message.
@@ -185,7 +185,8 @@ struct Drawn {
 
 /// The temperature that matters most among the components on show, in the chosen unit:
 /// that of the sensor closest to its limit once one is past its warning, as in the
-/// table, and otherwise the highest.
+/// table, and otherwise the highest. The motherboard's only comes up when it is too
+/// warm, because it always runs warm somewhere and hardly follows what the PC does.
 fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
     // A stale number looks exactly like a live one, so show none (the plain icon)
     // until the feed is connected and sending fresh values. While it is starting,
@@ -213,7 +214,8 @@ fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
             }
             None => {
                 tip.push_str(&format!("\n{} {}", component.title, temp(highest)));
-                ((0.0, highest), Heat::Normal)
+                let urgency = if component.kind == Kind::System { -1.0 } else { 0.0 };
+                ((urgency, highest), Heat::Normal)
             }
         };
         if first.is_none_or(|(most, _)| urgency > most) {

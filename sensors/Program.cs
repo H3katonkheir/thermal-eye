@@ -94,9 +94,21 @@ static class Helper
         return computer;
     }
 
+    // A device whose Update() throws loses only its own readings, not the whole stream.
+    static readonly HashSet<IHardware> Failed = [];
+    static readonly Queue<string> Problems = new();
+
     static void Update(IHardware hardware)
     {
-        hardware.Update();
+        try
+        {
+            hardware.Update();
+            Failed.Remove(hardware);
+        }
+        catch (Exception e)
+        {
+            if (Failed.Add(hardware)) Problems.Enqueue($"{hardware.Name} could not be read: {e.GetType().Name}: {e.Message}");
+        }
         foreach (var sub in hardware.SubHardware) Update(sub);
     }
 
@@ -115,6 +127,7 @@ static class Helper
         for (int frame = 0; frame < maxFrames; frame++)
         {
             foreach (var h in computer.Hardware) Update(h);
+            while (Problems.TryDequeue(out var problem)) Report(pipe, problem);
 
             var hardware = Flatten(computer.Hardware).ToList();
             var current = hardware.SelectMany(h => h.Sensors).Where(s => Wanted.Contains(s.SensorType)).ToList();
@@ -181,7 +194,7 @@ static class Helper
         json.WriteStartArray("v");
         foreach (var s in sensors)
         {
-            if (s.Value is float v && float.IsFinite(v)) json.WriteNumberValue(MathF.Round(v, 2));
+            if (!Failed.Contains(s.Hardware) && s.Value is float v && float.IsFinite(v)) json.WriteNumberValue(MathF.Round(v, 2));
             else json.WriteNullValue();
         }
         json.WriteEndArray();

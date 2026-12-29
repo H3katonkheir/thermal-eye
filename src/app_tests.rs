@@ -966,12 +966,14 @@ fn a_reading_past_a_hundred_degrees_stays_on_the_scale() {
 #[test]
 fn hovering_the_graph_reads_out_what_is_there() {
     let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
-    // The samples are a few seconds old, so only the right end has values.
-    let end = pos2(widget.width() - 56.0, widget.plot().center().y);
-    widget.hover(end);
-    assert!(widget.shows("Now"));
-    widget.hover(end - vec2(200.0, 0.0));
-    assert!(!widget.shows("Now"));
+    let middle = widget.plot().center().y;
+    let mut reads_now = |x: f32| {
+        widget.hover(pos2(x, middle));
+        widget.shows("Now")
+    };
+    // The names take up some of the right side.
+    let now = (0..200).map(|step| WIDTH - step as f32 / 2.0).find(|&x| reads_now(x));
+    assert!(!reads_now(now.expect("the newest readings are at the right end") - 200.0));
 }
 
 #[test]
@@ -990,6 +992,27 @@ fn hovering_the_graph_is_safe_with_any_number_of_lines() {
             }
         }
         assert_eq!(counted, crowded, "a list that is cut short says how long it is");
+    }
+}
+
+#[test]
+fn long_names_stay_inside_the_graph() {
+    const DRIVE: &str = "t:/nvme/3/temperature/0";
+    let metrics = config::Metrics { high: true, avg: true, usage: true };
+    let config = Config { graph_open: true, graphed: keys(&["cpu", DRIVE]), window_seconds: 60, metrics, ..Config::default() };
+    let mut widget = Harness::new(config);
+    widget.after(|monitor| {
+        (0..60).for_each(|_| monitor.ingest(&sample(45.0)));
+        let drive = monitor.components.iter_mut().flat_map(|part| &mut part.rows).find(|row| row.key == DRIVE).unwrap();
+        drive.label = "A drive with a name that goes on for longer than there could ever be room for".into();
+    });
+    let plot = widget.plot();
+    for x in (50..widget.width() as usize - 120).step_by(10) {
+        widget.frame(vec![Event::PointerMoved(pos2(x as f32, plot.center().y))]);
+        assert!(widget.shows_part(" ago"));
+        let inside = |rect: &Rect| rect.left() > 1.0 && rect.right() < widget.width() - 1.0;
+        let cut_off = widget.drawn.iter().find(|(text, rect)| !text.is_empty() && !inside(rect));
+        assert!(cut_off.is_none(), "{cut_off:?} with the pointer at {x}");
     }
 }
 

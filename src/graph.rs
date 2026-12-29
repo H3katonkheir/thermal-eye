@@ -82,7 +82,7 @@ pub struct Plot<'a> {
 const LEFT_AXIS: f32 = 42.0;
 /// The least and most room for the names at the ends of the lines, and what is around them.
 const NAMES: Rangef = Rangef { min: 44.0, max: 100.0 };
-const NAME_LEFT: f32 = 10.0;
+const NAME_LEFT: f32 = 13.0;
 const NAME_RIGHT: f32 = 2.0;
 const TIME_AXIS: f32 = 22.0;
 const TOP: f32 = 8.0;
@@ -207,7 +207,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
     name_ends(ui, &painter, &lanes, plot);
 
     if let Some(pointer) = response.hover_pos().filter(|pos| area.expand2(vec2(0.0, 6.0)).contains(*pos)) {
-        hover(&painter, rect, area, &lanes, pointer, plot);
+        hover(ui, &painter, area, &lanes, pointer, plot);
     }
 }
 
@@ -300,13 +300,17 @@ fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot)
         let places = spread(ends.iter().map(|(y, _)| *y).collect(), lane.rect.bottom());
         let left = lane.rect.right() + NAME_LEFT;
         let room = painter.clip_rect().right() - NAME_RIGHT - left;
-        for ((y, line), place) in ends.iter().zip(places) {
-            let faded = plot.pointed.is_some_and(|key| key != line.key);
-            let shade = if faded { 0.3 } else { 1.0 };
-            painter.circle_filled(pos2(lane.rect.right(), *y), 5.0, WELL);
-            painter.circle_filled(pos2(lane.rect.right(), *y), 3.5, line.color.gamma_multiply(shade));
+        let shade = |line: &Line| if plot.pointed.is_some_and(|key| key != line.key) { 0.3 } else { 1.0 };
+        let named = || ends.iter().zip(&places).map(|((y, line), place)| (pos2(lane.rect.right(), *y), *place, *line));
+        // A name that had to move aside is next to another line's end, so tie it to its own.
+        for (end, place, line) in named().filter(|(end, place, _)| (place - end.y).abs() > 2.0) {
+            painter.line_segment([end, pos2(left - 2.0, place)], Stroke::new(1.0, line.color.gamma_multiply(shade(line))));
+        }
+        for (end, place, line) in named() {
+            painter.circle_filled(end, 5.0, WELL);
+            painter.circle_filled(end, 3.5, line.color.gamma_multiply(shade(line)));
             let name = fit_text(ui, &line.name, &body(SMALL), room);
-            painter.text(pos2(left, place), Align2::LEFT_CENTER, name, body(SMALL), SOFT.gamma_multiply(shade));
+            painter.text(pos2(left, place), Align2::LEFT_CENTER, name, body(SMALL), SOFT.gamma_multiply(shade(line)));
         }
     }
 }
@@ -325,7 +329,8 @@ fn spread(mut places: Vec<f32>, bottom: f32) -> Vec<f32> {
     places
 }
 
-fn hover(painter: &Painter, rect: Rect, area: Rect, lanes: &[Option<Lane>; 2], pointer: Pos2, plot: &Plot) {
+fn hover(ui: &Ui, painter: &Painter, area: Rect, lanes: &[Option<Lane>; 2], pointer: Pos2, plot: &Plot) {
+    let rect = painter.clip_rect();
     let fraction = ((pointer.x - area.left()) / area.width()).clamp(0.0, 1.0);
     // The readings under the pointer, one row for each thing on the graph.
     let mut rows: Vec<(&Line, [String; 3])> = Vec::new();
@@ -355,16 +360,25 @@ fn hover(painter: &Painter, rect: Rect, area: Rect, lanes: &[Option<Lane>; 2], p
 
     let shown: Vec<Measure> =
         Measure::ALL.into_iter().filter(|m| rows.iter().any(|(_, values)| !values[*m as usize].is_empty())).collect();
-    let (row_h, column_w, margin) = (17.0, 40.0, 10.0);
+    let (row_h, column_w, margin, gap) = (17.0, 40.0, 10.0, 14.0);
     // As many rows as fit inside the graph, which can be shorter than TOOLTIP_ROWS needs.
     let room = ((rect.height() - 2.0 * margin - row_h) / row_h).floor().max(1.0) as usize;
     let total = rows.len();
     rows.truncate(TOOLTIP_ROWS.min(room));
-    let name_w =
-        rows.iter().map(|(line, _)| painter.layout_no_wrap(line.name.clone(), body(SMALL), TEXT).size().x).fold(56.0, f32::max);
-    let size =
-        vec2(2.0 * margin + 16.0 + name_w + column_w * shown.len() as f32, 2.0 * margin + row_h * (rows.len() + 1) as f32 - 4.0);
-    let left = if x + 14.0 + size.x < rect.right() { x + 14.0 } else { x - 14.0 - size.x };
+    let ago = (plot.seconds as f32 * (1.0 - fraction)).round() as u32;
+    let mut heading = if ago == 0 { "Now".to_owned() } else { format!("{} ago", age(ago)) };
+    if total > rows.len() {
+        heading.push_str(&format!(", {} of {total}", rows.len()));
+    }
+
+    // Names give way until the panel fits on one side of the pointer, wherever that is.
+    let around = 2.0 * margin + 16.0 + column_w * shown.len() as f32;
+    let name_room = rect.width() / 2.0 - gap - 2.0 - around;
+    let names: Vec<String> = rows.iter().map(|(line, _)| fit_text(ui, &line.name, &body(SMALL), name_room)).collect();
+    let least = (text_width(ui, &heading, &body(SMALL)) - 15.0).max(56.0);
+    let name_w = names.iter().map(|name| text_width(ui, name, &body(SMALL))).fold(least, f32::max);
+    let size = vec2(around + name_w, 2.0 * margin + row_h * (rows.len() + 1) as f32 - 4.0);
+    let left = if x + gap + size.x < rect.right() { x + gap } else { (x - gap - size.x).max(rect.left() + 2.0) };
     let highest = rect.top() + 2.0;
     let top = (pointer.y - size.y / 2.0).clamp(highest, (rect.bottom() - size.y - 2.0).max(highest));
     let panel = Rect::from_min_size(pos2(left, top), size);
@@ -373,19 +387,14 @@ fn hover(painter: &Painter, rect: Rect, area: Rect, lanes: &[Option<Lane>; 2], p
 
     let column = |index: usize| panel.right() - margin - column_w * (shown.len() - 1 - index) as f32;
     let y = |row: usize| panel.top() + margin + row_h * (row as f32 + 0.5) - 2.0;
-    let ago = (plot.seconds as f32 * (1.0 - fraction)).round() as u32;
-    let mut heading = if ago == 0 { "Now".to_owned() } else { format!("{} ago", age(ago)) };
-    if total > rows.len() {
-        heading.push_str(&format!(", {} of {total}", rows.len()));
-    }
     painter.text(pos2(panel.left() + margin, y(0)), Align2::LEFT_CENTER, heading, body(SMALL), SOFT);
     for (index, measure) in shown.iter().enumerate() {
         painter.text(pos2(column(index), y(0)), Align2::RIGHT_CENTER, measure.title(), body(SMALL), SOFT);
     }
-    for (row, (line, values)) in rows.iter().enumerate() {
+    for (row, ((line, values), name)) in rows.iter().zip(&names).enumerate() {
         let y = y(row + 1);
         painter.hline(panel.left() + margin..=panel.left() + margin + 10.0, y, Stroke::new(2.0, line.color));
-        painter.text(pos2(panel.left() + margin + 16.0, y), Align2::LEFT_CENTER, &line.name, body(SMALL), TEXT);
+        painter.text(pos2(panel.left() + margin + 16.0, y), Align2::LEFT_CENTER, name, body(SMALL), TEXT);
         for (index, measure) in shown.iter().enumerate() {
             painter.text(pos2(column(index), y), Align2::RIGHT_CENTER, &values[*measure as usize], strong(SMALL), TEXT);
         }

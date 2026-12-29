@@ -1,5 +1,7 @@
 //! The table: its header, a row for each component, and what an opened row shows.
 
+use eframe::egui::accesskit::Action;
+
 use super::*;
 
 const SENSOR_H: f32 = 26.0;
@@ -171,6 +173,7 @@ impl ThermalEye {
         let compact = self.config.compact;
         let expandable = !compact && component.has_details();
         let open = config::contains(&self.config.expanded, &component.key);
+        let toggle = if open { Action::Collapse } else { Action::Expand };
         let sense = if expandable { Sense::click() } else { Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(vec2(grid.width, size.row_h), sense);
         let x = |x: f32| rect.left() + x;
@@ -190,7 +193,8 @@ impl ThermalEye {
             if response.hovered() {
                 ui.painter().rect_filled(rect, 0.0, HOVER);
             }
-            if response.clicked() {
+            // A screen reader asks for this by name, which egui doesn't count as a click.
+            if response.clicked() || ui.input(|input| input.has_accesskit_action_request(response.id, toggle)) {
                 config::toggle(&mut self.config.expanded, &component.key);
             }
             let chevron = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
@@ -258,7 +262,10 @@ impl ThermalEye {
         }
         describe(&response, if expandable { Role::Button } else { Role::Label }, &words, None);
         if expandable {
-            ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_expanded(open);
+                node.add_action(toggle);
+            });
         }
         focus_ring(ui, &response, rect.shrink(1.0), 4.0);
     }

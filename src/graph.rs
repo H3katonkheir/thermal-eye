@@ -1,8 +1,12 @@
 //! The history plot: temperatures and usage in lanes of their own, over the same span.
 
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
 use eframe::egui::epaint::{BandPoint, BandShape};
 use eframe::egui::{
-    Align, Align2, Color32, CornerRadius, Painter, Pos2, Rangef, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, Galley, Painter, Pos2, Rangef, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2,
 };
 
 use crate::controls::{describe, fit_text, text_width, toggle_button};
@@ -192,9 +196,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
         lane.rule(&painter, 100.0, Some("100%".to_owned()));
     }
 
-    if let Some(lane) = temperatures {
-        draw_thresholds(&painter, lane, plot);
-    }
+    let limits = temperatures.as_ref().map(|lane| draw_thresholds(&painter, lane, plot)).unwrap_or_default();
     // Usage goes underneath, and whatever is pointed at goes on top.
     let is_pointed = |line: &Line| plot.pointed == Some(line.key.as_str());
     for on_top in [false, true] {
@@ -203,6 +205,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
             let Some(lane) = lane_of(&lanes, line) else { continue };
             draw_line(&painter, lane, line, if faded { line.color.gamma_multiply(0.22) } else { line.color });
         }
+    }
+    for (place, name) in limits {
+        draw_outlined(&painter, place, &name);
     }
     name_ends(ui, &painter, &lanes, plot);
 
@@ -248,13 +253,13 @@ fn draw_line(painter: &Painter, lane: &Lane, line: &Line, color: Color32) {
     }
 }
 
-/// Dashed lines at the thresholds, drawn before the readings, which matter more.
-/// Each has its name above it or else below, as far left as that is clear of the readings.
-fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) {
+/// Dashed lines at the thresholds, drawn before the readings, which matter more. Returns their names and
+/// where these go: above the line or else below, as far left as that is clear of the readings.
+fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) -> Vec<(Pos2, Arc<Galley>)> {
     let readings = plot.lines.iter().filter(|line| line.measure != Measure::Usage).flat_map(|line| lane.runs(&line.points));
     let readings: Vec<Rect> =
         readings.flat_map(|run| run.windows(2).map(|ends| Rect::from_two_pos(ends[0], ends[1])).collect::<Vec<_>>()).collect();
-    let mut named: Vec<Rect> = Vec::new();
+    let mut names: Vec<(Pos2, Arc<Galley>)> = Vec::new();
     for threshold in &plot.thresholds {
         let y = lane.y(threshold.value);
         let ends = [pos2(lane.rect.left(), y), pos2(lane.rect.right(), y)];
@@ -265,7 +270,8 @@ fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) {
         let start = lane.rect.left() + 6.0;
         let clear = |top: f32, readings: &[Rect]| {
             let height = Rangef::new(top, top + size.y);
-            let taken = readings.iter().chain(&named).filter(|taken| taken.y_range().intersects(height));
+            let named = names.iter().map(|(place, name)| Rect::from_min_size(*place, name.size()));
+            let taken = readings.iter().copied().chain(named).filter(|taken| taken.y_range().intersects(height));
             let mut taken: Vec<Rangef> = taken.map(|taken| taken.x_range().expand(6.0)).collect();
             taken.sort_by(|a, b| a.min.total_cmp(&b.min));
             let past = |left: f32, taken: &Rangef| if taken.min < left + size.x && taken.max > left { taken.max } else { left };
@@ -274,10 +280,18 @@ fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) {
         };
         let above = y - size.y;
         let place = clear(above, &readings).or_else(|| clear(y, &readings)).or_else(|| clear(above, &[]));
-        let place = place.unwrap_or(pos2(start, above));
-        painter.galley(place, galley, SOFT);
-        named.push(Rect::from_min_size(place, size));
+        names.push((place.unwrap_or(pos2(start, above)), galley));
     }
+    names
+}
+
+/// Text with an edge in the background's colour, so that it can be read where a line runs through it.
+fn draw_outlined(painter: &Painter, place: Pos2, text: &Arc<Galley>) {
+    for side in 0..8 {
+        let aside = Vec2::angled(side as f32 * TAU / 8.0) * 1.5;
+        painter.galley_with_override_text_color(place + aside, text.clone(), WELL);
+    }
+    painter.galley(place, text.clone(), SOFT);
 }
 
 /// Names each row's line at its newest point, so the graph needs no key.

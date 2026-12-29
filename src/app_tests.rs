@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::{Receiver, channel};
 
-use eframe::egui::accesskit::Node;
+use eframe::egui::accesskit::{Action, ActionRequest, Node, NodeId, TreeId};
 use eframe::egui::output::OutputEvent;
 use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Shape, ViewportId};
 
@@ -48,7 +48,8 @@ fn sample_with(value: f32, others: &[(&str, f32)]) -> Vec<u8> {
 /// Text, and the part of it left visible by its clip rect, as when a scroll area hides rows.
 fn collect_text(shape: &Shape, clip: Rect, into: &mut Vec<(String, Rect)>) {
     match shape {
-        Shape::Text(text) => {
+        // A copy in one colour is only the edge around a text.
+        Shape::Text(text) if text.override_text_color.is_none() => {
             let shown = text.visual_bounding_rect().intersect(clip);
             if shown.is_positive() {
                 into.push((text.galley.text().to_owned(), shown));
@@ -74,7 +75,7 @@ struct Harness {
     /// Names of the controls that got the keyboard focus.
     focused: Vec<String>,
     /// What a screen reader finds in the window: each thing's role and words.
-    spoken: Vec<(Role, String)>,
+    spoken: Vec<(NodeId, Role, String)>,
     /// Every piece of text drawn in the last frame, and where.
     drawn: Vec<(String, Rect)>,
     screen_height: f32,
@@ -151,8 +152,8 @@ impl Harness {
             }
         }
         if let Some(update) = &output.platform_output.accesskit_update {
-            let words = |node: &Node| (node.role(), node.label().or(node.value()).unwrap_or_default().to_owned());
-            self.spoken = update.nodes.iter().map(|(_, node)| words(node)).collect();
+            let words = |node: &Node| node.label().or(node.value()).unwrap_or_default().to_owned();
+            self.spoken = update.nodes.iter().map(|(id, node)| (*id, node.role(), words(node))).collect();
         }
         if let Some(viewport) = output.viewport_output.get(&ViewportId::ROOT) {
             self.commands.extend(viewport.commands.iter().cloned());
@@ -163,6 +164,13 @@ impl Harness {
     fn after(&mut self, change: impl FnOnce(&mut Monitor)) {
         change(&mut self.monitor.lock().unwrap());
         self.frame(Vec::new());
+    }
+
+    /// Asks for something the way a screen reader does, which need not be a click.
+    fn ask(&mut self, words: &str, action: Action) {
+        let (target_node, ..) = *self.spoken.iter().find(|(.., spoken)| spoken.starts_with(words)).expect("not found");
+        let request = ActionRequest { action, target_tree: TreeId::ROOT, target_node, data: None };
+        self.frame(vec![Event::AccessKitActionRequest(request)]);
     }
 
     fn press(&mut self, pos: Pos2, pressed: bool) {
@@ -424,7 +432,7 @@ fn a_screen_reader_finds_the_readings_and_what_can_be_pressed() {
     let mut widget = Harness::new(Config { expanded, graph_open: true, ..Config::default() });
     widget.ctx.enable_accesskit();
     widget.after(|monitor| monitor.link = Link::Connected { elevated: false });
-    let finds = |widget: &Harness, words: &str| widget.spoken.iter().any(|(_, spoken)| spoken == words);
+    let finds = |widget: &Harness, words: &str| widget.spoken.iter().any(|(.., spoken)| spoken == words);
     for words in [
         "CPU, RAM and board temperatures need admin access",
         "Tctl, now 45°",
@@ -442,8 +450,19 @@ fn a_screen_reader_finds_the_readings_and_what_can_be_pressed() {
         assert!(finds(&widget, words), "{words:?} is not among {:?}", widget.spoken);
     }
     let pressable = [Role::Button, Role::CheckBox, Role::RadioButton, Role::Switch];
-    let nameless = widget.spoken.iter().filter(|(role, words)| pressable.contains(role) && words.is_empty());
+    let nameless = widget.spoken.iter().filter(|(_, role, words)| pressable.contains(role) && words.is_empty());
     assert_eq!(nameless.count(), 0);
+}
+
+#[test]
+fn a_screen_reader_opens_and_closes_a_row() {
+    let mut widget = Harness::new(Config::default());
+    widget.ctx.enable_accesskit();
+    widget.frame(Vec::new());
+    widget.ask("GPU,", Action::Expand);
+    assert_eq!(widget.app.config.expanded, ["gpu0"]);
+    widget.ask("GPU,", Action::Collapse);
+    assert!(widget.app.config.expanded.is_empty());
 }
 
 #[test]

@@ -288,15 +288,15 @@ impl State {
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         data.uCallbackMessage = ICON_EVENT;
         data.hIcon = self.icon.as_ref().map(|drawn| drawn.handle).unwrap_or_default();
-        copy_text(&next.tip, &mut data.szTip);
-        let action = if self.shown.is_some() { NIM_MODIFY } else { NIM_ADD };
-        // Adding fails while Explorer is still starting, as at sign-in. The next
-        // tick tries again.
-        if unsafe { Shell_NotifyIconW(action, &data) }.as_bool() {
-            self.shown = Some(next);
-        } else if action == NIM_MODIFY {
-            self.shown = None;
+        if self.shown.is_none() {
+            // Windows goes on using the first text as the icon's name, so that is only the app's.
+            // While Explorer is busy, as at sign-in, this may work and still report a failure.
+            copy_text("Thermal Eye", &mut data.szTip);
+            let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
         }
+        // This only works if there is an icon. If not, the next tick tries again.
+        copy_text(&next.tip, &mut data.szTip);
+        self.shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool().then_some(next);
         self.icon_shown.store(self.shown.is_some(), Ordering::Relaxed);
     }
 
@@ -357,6 +357,7 @@ impl State {
 /// Fills a shell text field, shortened if need be so that it still ends with a zero.
 fn copy_text(text: &str, field: &mut [u16]) {
     let room = field.len() - 1;
+    field.fill(0);
     field.iter_mut().zip(text.encode_utf16().take(room)).for_each(|(slot, unit)| *slot = unit);
 }
 

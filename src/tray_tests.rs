@@ -30,7 +30,7 @@ fn shows_the_hottest_component_in_its_colour() {
     let monitor = monitor(&[(CPU_TCTL, 61.4), (GPU_HOT_SPOT, 72.6), (DRIVE, 40.0)]);
     let shown = reading(&monitor, &settings());
     let gpu = monitor.components.iter().find(|c| c.key == "gpu0").unwrap();
-    assert_eq!(shown.face, Some(("73".to_owned(), heat_text(72.6, gpu.warn, gpu.critical))));
+    assert_eq!(shown.face, Some(("73".to_owned(), Heat::of(72.6, gpu.warn, gpu.critical).color())));
     assert_eq!(shown.tip, "Thermal Eye\nCPU 61°\nGPU 73°\nStorage 40°");
 }
 

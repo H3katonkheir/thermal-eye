@@ -1,71 +1,110 @@
 //! The settings panel, opened from the title bar.
 
-use std::time::Instant;
-
-use eframe::egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
-
-use super::{
-    COPIED_NOTE_TIME, COOL_HELP, HEADER_H, HOT_HELP, MAX_HELP, MIN_HELP, PAD, SETTINGS_ROW_H, ThermalEye, X_NAME, elide, is_live,
-    show_full_text,
-};
-use crate::bridge::Command;
-use crate::config;
+use super::*;
 use crate::diagnostics;
-use crate::model::{Link, Monitor, UpdateState};
-use crate::theme::*;
-use crate::update;
 
-// The panel's rows, top to bottom.
-pub(super) const ACCESS_ROW: usize = 0;
-pub(super) const UNIT_ROW: usize = 1;
-pub(super) const COMPONENTS_ROW: usize = 2;
-pub(super) const COLUMNS_ROW: usize = 3;
-pub(super) const AUTOSTART_ROW: usize = 4;
-pub(super) const MINIMIZED_ROW: usize = 5;
-pub(super) const TRAY_ROW: usize = 6;
-pub(super) const TASKBAR_ROW: usize = 7;
-pub(super) const CLOSE_ROW: usize = 8;
-pub(super) const UPDATES_ROW: usize = 9;
-pub(super) const VERSION_ROW: usize = 10;
-pub(super) const DIAGNOSTICS_ROW: usize = 11;
-const ROWS: usize = 12;
-/// Distance from the labels to the controls.
-const CONTROLS_X: f32 = 150.0;
-const OFF_ON: [(&str, bool); 2] = [("Off", false), ("On", true)];
+const HEADING_H: f32 = 36.0;
+const ROW_H: f32 = 32.0;
+const CONTROL_H: f32 = 24.0;
+/// Room for the line between two groups of settings.
+const RULE_H: f32 = 13.0;
+const GAP: f32 = 4.0;
 
-/// Where things go in the panel, one setting per row.
-struct Layout {
-    top: f32,
+/// Lays out one setting per row: a label, a hint after it, and a control at the right.
+struct Form<'a> {
+    ui: &'a Ui,
+    /// The row's area, moved down as rows are added.
+    row: Rect,
     left: f32,
-    /// Left edge of the controls.
-    start: f32,
+    right: f32,
 }
 
-impl Layout {
-    fn y(&self, row: usize) -> f32 {
-        self.top + SETTINGS_ROW_H * (row as f32 + 0.5)
+impl Form<'_> {
+    fn advance(&mut self, height: f32) -> Rect {
+        let row = self.row.with_max_y(self.row.top() + height);
+        self.row = self.row.translate(vec2(0.0, height));
+        row
     }
 
-    fn label(&self, ui: &Ui, row: usize, text: &str) {
-        ui.painter().text(pos2(self.left, self.y(row)), Align2::LEFT_CENTER, text, body(12.5), MUTED);
+    fn rule(&mut self) {
+        let y = self.advance(RULE_H).center().y;
+        self.ui.painter().hline(self.left..=self.right, y, Stroke::new(1.0, RULE));
     }
 
-    fn chip(&self, x: f32, row: usize, width: f32) -> Rect {
-        Rect::from_min_size(pos2(x, self.y(row) - 11.0), vec2(width, 22.0))
+    /// Writes the label and hint of a row, up to `end`. Returns where they end.
+    fn words(&self, row: Rect, label: &str, hint: &str, end: f32) -> f32 {
+        let line = baseline(row.center().y, MEDIUM);
+        let label = write(self.ui.painter(), pos2(self.left, line), Align::Min, label, body(MEDIUM), TEXT);
+        if hint.is_empty() {
+            return label.right();
+        }
+        let left = label.right() + 10.0;
+        fitted(self.ui, pos2(left, line), hint, body(SMALL), MUTED, end - left).right()
     }
 
-    /// Two chips with the current option lit. Returns the other option when it is clicked.
-    fn choice<T: Copy + PartialEq>(&self, ui: &Ui, row: usize, id: &str, options: [(&str, T); 2], current: T) -> Option<T> {
-        let mut picked = None;
-        for (index, (text, value)) in options.into_iter().enumerate() {
-            let rect = self.chip(self.start + index as f32 * 46.0, row, 40.0);
-            let response = ui.interact(rect, ui.scope_id().with((id, text)), Sense::click());
-            chip_painter(ui.painter(), rect, text, current == value, response.hovered());
-            if response.clicked() && current != value {
-                picked = Some(value);
+    /// The words of a row whose control has a name of its own.
+    fn label(&self, row: Rect, label: &str, hint: &str, end: f32) -> f32 {
+        read_out(self.ui, row.with_max_x(end), label, format!("{label} {hint}").trim_end());
+        self.words(row, label, hint, end)
+    }
+
+    /// A switch. The whole row works it. Returns true when it is clicked.
+    fn switch(&mut self, label: &str, hint: &str, on: bool) -> bool {
+        let row = self.advance(ROW_H);
+        let response = press(self.ui, row, self.ui.scope_id().with(("switch", label)), Role::Switch, label, Some(on));
+        self.ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(hint));
+        if response.hovered() {
+            self.ui.painter().rect_filled(row, 0.0, HOVER);
+        }
+        let knob = Rect::from_min_max(pos2(self.right - 36.0, row.center().y - 9.0), pos2(self.right, row.center().y + 9.0));
+        self.words(row, label, hint, knob.left() - 10.0);
+        switch(self.ui, knob, on, response.hovered());
+        focus_ring(self.ui, &response, row.shrink2(vec2(8.0, 1.0)), 5.0);
+        response.clicked()
+    }
+
+    /// A button, or just the words while there is nothing to press.
+    fn button(&mut self, label: &str, hint: &str, text: Option<&str>) -> bool {
+        let row = self.advance(ROW_H);
+        let width = text.map_or(0.0, |text| text_width(self.ui, text, &strong(SMALL)) + 24.0);
+        let place = Rect::from_center_size(pos2(self.right - width / 2.0, row.center().y), vec2(width, CONTROL_H));
+        self.label(row, label, hint, place.left() - 10.0);
+        text.is_some_and(|text| button(self.ui, place, text))
+    }
+
+    /// Chips to tick, over as many lines as they need. Returns the one clicked.
+    fn chips(&mut self, label: &str, hint: &str, chips: &[(&str, bool, String)]) -> Option<usize> {
+        let row = self.advance(ROW_H);
+        let mut start = self.label(row, label, hint, self.right) + 12.0;
+        let widths: Vec<f32> = chips.iter().map(|(text, ..)| text_width(self.ui, text, &strong(SMALL)) + 32.0).collect();
+        let mut clicked = None;
+        let (mut line, mut first) = (row, 0);
+        while first < chips.len() {
+            // As many as fit, and at least one.
+            let mut width = widths[first];
+            let mut end = first + 1;
+            while end < chips.len() && start + width + GAP + widths[end] <= self.right {
+                width += GAP + widths[end];
+                end += 1;
+            }
+            let mut x = self.right - width;
+            for (index, (text, on, help)) in chips.iter().enumerate().take(end).skip(first) {
+                let place = Rect::from_min_size(pos2(x, line.center().y - CONTROL_H / 2.0), vec2(widths[index], CONTROL_H));
+                let mut response = check_chip(self.ui, place, text, *on);
+                if !help.is_empty() {
+                    response = response.on_hover_text(help);
+                }
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+                x += widths[index] + GAP;
+            }
+            (first, start) = (end, self.left);
+            if first < chips.len() {
+                line = self.advance(CONTROL_H + GAP);
             }
         }
-        picked
+        clicked
     }
 }
 
@@ -81,178 +120,115 @@ fn sensor_access(monitor: &Monitor) -> &'static str {
 }
 
 impl ThermalEye {
-    pub(super) fn settings_height(&self) -> f32 {
-        SETTINGS_ROW_H * ROWS as f32
-    }
+    /// Draws the settings and returns their height.
+    pub(super) fn settings_panel(&mut self, ui: &mut Ui, grid: &Grid, monitor: &Monitor) -> f32 {
+        let area = Rect::from_min_size(ui.cursor().min, vec2(grid.width, HEADING_H));
+        let mut form = Form { ui, row: area, left: area.left() + grid.size.name, right: area.right() - grid.size.name };
 
-    /// Heading of the settings view, with the way back to the table.
-    pub(super) fn settings_header(&mut self, ui: &mut Ui, width: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
-        let y = rect.center().y;
-        caps(ui.painter(), pos2(rect.left() + PAD + X_NAME, y), Align2::LEFT_CENTER, "SETTINGS", FAINT);
-        let done = Rect::from_min_size(pos2(rect.right() - PAD - 64.0, y - 10.0), vec2(64.0, 20.0));
-        let response = ui.interact(done, ui.scope_id().with("settings-done"), Sense::click());
-        chip_painter(ui.painter(), done, "Done", false, response.hovered());
-        if response.clicked() {
+        let heading = form.advance(HEADING_H);
+        write(ui.painter(), pos2(form.left, baseline(heading.center().y, LARGE)), Align::Min, "Settings", strong(LARGE), TEXT);
+        let done = Rect::from_center_size(pos2(form.right - 28.0, heading.center().y), vec2(56.0, CONTROL_H));
+        if button(ui, done, "Done") {
             self.settings_open = false;
         }
+        let row = form.advance(ROW_H);
+        let access = sensor_access(monitor);
+        read_out(ui, row, "access", &format!("Sensor access: {access}"));
+        form.words(row, "Sensor access", "", form.right);
+        write(ui.painter(), pos2(form.right, baseline(row.center().y, MEDIUM)), Align::Max, access, body(MEDIUM), SOFT);
+        form.rule();
+        self.display_settings(&mut form, monitor);
+        form.rule();
+        self.window_settings(&mut form, monitor);
+        form.rule();
+        self.upkeep_settings(&mut form, monitor);
+
+        let height = form.row.top() - area.top();
+        ui.advance_cursor_after_rect(area.with_max_y(area.top() + height));
+        height
     }
 
-    pub(super) fn settings_panel(&mut self, ui: &mut Ui, width: f32, monitor: &Monitor) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, self.settings_height()), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, NESTED_BG);
-        ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, BORDER));
-        let left = rect.left() + PAD + X_NAME;
-        let layout = Layout { top: rect.top(), left, start: left + CONTROLS_X };
-
-        layout.label(ui, UNIT_ROW, "Temperature unit");
-        let units = [("°C", false), ("°F", true)];
-        if let Some(fahrenheit) = layout.choice(ui, UNIT_ROW, "unit", units, self.config.fahrenheit) {
-            self.config.fahrenheit = fahrenheit;
-        }
-
-        layout.label(ui, COMPONENTS_ROW, "Show components");
-        let mut x = layout.start;
-        for component in &monitor.components {
-            let chip = 22.0 + component.title.len() as f32 * 7.0;
-            let rect = layout.chip(x, COMPONENTS_ROW, chip);
-            let response = ui.interact(rect, ui.scope_id().with(("show", &component.key)), Sense::click());
-            let shown = !config::contains(&self.config.hidden, &component.key);
-            chip_painter(ui.painter(), rect, &component.title, shown, response.hovered());
-            if response.clicked() {
-                config::toggle(&mut self.config.hidden, &component.key);
+    fn display_settings(&mut self, form: &mut Form, monitor: &Monitor) {
+        let row = form.advance(ROW_H);
+        form.label(row, "Temperature unit", "", form.right);
+        for (text, fahrenheit, right) in [("°C", false, 58.0), ("°F", true, 18.0)] {
+            let center = pos2(form.right - right, row.center().y);
+            let place = Rect::from_center_size(center, vec2(36.0, CONTROL_H));
+            if segment(form.ui, place, text, self.config.fahrenheit == fahrenheit) {
+                self.config.fahrenheit = fahrenheit;
             }
-            x += chip + 6.0;
         }
 
-        layout.label(ui, COLUMNS_ROW, "Show columns");
-        let live = is_live(&self.config);
+        let shown = |component: &Component| !config::contains(&self.config.hidden, &component.key);
+        let chips: Vec<_> = monitor.components.iter().map(|c| (c.title.as_str(), shown(c), String::new())).collect();
+        if let Some(clicked) = form.chips("Components", "", &chips) {
+            config::toggle(&mut self.config.hidden, &monitor.components[clicked].key);
+        }
+
         let columns = &mut self.config.columns;
-        let chips = [
-            ("Hot", &mut columns.hot, HOT_HELP, false),
-            ("Max", &mut columns.max, MAX_HELP, true),
-            ("Cool", &mut columns.cool, COOL_HELP, false),
-            ("Min", &mut columns.min, MIN_HELP, true),
+        let optional: Vec<_> = Reading::ALL.into_iter().filter(|reading| reading.setting(columns).is_some()).collect();
+        let help = |reading: Reading| {
+            let live = if reading.needs_span() { ".\nLive has no span, so it leaves this out" } else { "" };
+            format!("{}{live}", reading.help())
+        };
+        let chips: Vec<_> =
+            optional.iter().map(|reading| (reading.title(), reading.setting(columns).is_some_and(|on| *on), help(*reading))).collect();
+        let hint = if self.config.window_seconds == SPANS[0].1 { "Live leaves out Max and Min" } else { "Avg always shows" };
+        if let Some(on) = form.chips("Columns", hint, &chips).and_then(|clicked| optional[clicked].setting(columns)) {
+            *on = !*on;
+        }
+    }
+
+    fn window_settings(&mut self, form: &mut Form, monitor: &Monitor) {
+        if form.switch("Start with Windows", "", monitor.autostart) {
+            let _ = self.commands.send(Command::SetAutostart(!monitor.autostart));
+        }
+        let config = &mut self.config;
+        let tray = config.tray_icon;
+        let needs_tray = |hint| if tray { hint } else { "Needs the temperature in tray" };
+        let switches = [
+            ("Start minimised", "", &mut config.start_minimized),
+            // New icons start out in the overflow, so say where to look.
+            ("Temperature in tray", "Windows may hide it under ^ at first", &mut config.tray_icon),
+            ("Hide taskbar button", needs_tray("Open it from the tray icon instead"), &mut config.hide_taskbar_button),
+            ("Close to tray", needs_tray("Exit from the tray icon's menu"), &mut config.close_to_tray),
         ];
-        let mut x = layout.start;
-        for (text, shown, help, needs_span) in chips {
-            let rect = layout.chip(x, COLUMNS_ROW, 40.0);
-            let mut tip = format!("{}: {help}", text.to_uppercase());
-            if needs_span {
-                tip.push_str("\nHidden in Live, where it would repeat ");
-                tip.push_str(if text == "Max" { "HOT" } else { "COOL" });
+        for (label, hint, on) in switches {
+            if form.switch(label, hint, *on) {
+                *on = !*on;
             }
-            let response = ui.interact(rect, ui.scope_id().with(("column", text)), Sense::click()).on_hover_text(tip);
-            chip_painter(ui.painter(), rect, text, *shown, response.hovered());
-            if response.clicked() {
-                *shown = !*shown;
-            }
-            x += 46.0;
-        }
-        if live {
-            let note = pos2(x + 4.0, layout.y(COLUMNS_ROW));
-            ui.painter().text(note, Align2::LEFT_CENTER, "Live hides Max, Min", body(11.0), FAINT);
-        }
-
-        layout.label(ui, AUTOSTART_ROW, "Start with Windows");
-        if let Some(enable) = layout.choice(ui, AUTOSTART_ROW, "autostart", OFF_ON, monitor.autostart) {
-            let _ = self.commands.send(Command::SetAutostart(enable));
-        }
-
-        layout.label(ui, MINIMIZED_ROW, "Start minimised");
-        if let Some(enable) = layout.choice(ui, MINIMIZED_ROW, "start-minimized", OFF_ON, self.config.start_minimized) {
-            self.config.start_minimized = enable;
-        }
-
-        layout.label(ui, TRAY_ROW, "Temperature in tray");
-        if let Some(enable) = layout.choice(ui, TRAY_ROW, "tray", OFF_ON, self.config.tray_icon) {
-            self.config.tray_icon = enable;
-        }
-        // New icons start out in the overflow, so say where to look.
-        let note = pos2(layout.start + 2.0 * 46.0 + 4.0, layout.y(TRAY_ROW));
-        ui.painter().text(note, Align2::LEFT_CENTER, "Windows may hide it under ^ at first", body(11.0), FAINT);
-
-        layout.label(ui, TASKBAR_ROW, "Hide taskbar button");
-        let current = self.config.hide_taskbar_button;
-        if let Some(enable) = layout.choice(ui, TASKBAR_ROW, "hide-taskbar", OFF_ON, current) {
-            self.config.hide_taskbar_button = enable;
-        }
-        let note = if self.config.tray_icon { "Open it from the tray icon instead" } else { "Needs the temperature in tray" };
-        let note_pos = pos2(layout.start + 2.0 * 46.0 + 4.0, layout.y(TASKBAR_ROW));
-        ui.painter().text(note_pos, Align2::LEFT_CENTER, note, body(11.0), FAINT);
-
-        layout.label(ui, CLOSE_ROW, "Close to tray");
-        if let Some(enable) = layout.choice(ui, CLOSE_ROW, "close-to-tray", OFF_ON, self.config.close_to_tray) {
-            self.config.close_to_tray = enable;
-        }
-        let note = if self.config.tray_icon { "Exit from the tray icon's menu" } else { "Needs the temperature in tray" };
-        let note_pos = pos2(layout.start + 2.0 * 46.0 + 4.0, layout.y(CLOSE_ROW));
-        ui.painter().text(note_pos, Align2::LEFT_CENTER, note, body(11.0), FAINT);
-
-        layout.label(ui, ACCESS_ROW, "Sensor access");
-        let status_pos = pos2(layout.start, layout.y(ACCESS_ROW));
-        ui.painter().text(status_pos, Align2::LEFT_CENTER, sensor_access(monitor), body(12.5), TEXT);
-
-        self.update_settings(ui, &layout, monitor);
-        self.diagnostics_setting(ui, &layout, monitor);
-    }
-
-    fn update_settings(&mut self, ui: &Ui, layout: &Layout, monitor: &Monitor) {
-        layout.label(ui, UPDATES_ROW, "Check for updates");
-        if let Some(enable) = layout.choice(ui, UPDATES_ROW, "updates", OFF_ON, self.config.check_updates) {
-            self.config.check_updates = enable;
-            let _ = self.commands.send(Command::SetAutomaticUpdates(enable));
-        }
-
-        layout.label(ui, VERSION_ROW, &format!("Version {}", update::CURRENT_VERSION));
-        let busy = matches!(
-            monitor.update,
-            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installing(_)
-        );
-        let (label, command) = match &monitor.update {
-            UpdateState::Ready(_) => ("Install", Command::InstallUpdate),
-            _ => ("Check now", Command::CheckForUpdate),
-        };
-        let button = layout.chip(layout.start, VERSION_ROW, 86.0);
-        if !busy {
-            let response = ui.interact(button, ui.scope_id().with("check-update"), Sense::click());
-            chip_painter(ui.painter(), button, label, false, response.hovered());
-            if response.clicked() {
-                let _ = self.commands.send(command);
-            }
-        }
-
-        let status = match &monitor.update {
-            UpdateState::Idle => String::new(),
-            UpdateState::Checking => "Checking…".to_owned(),
-            UpdateState::UpToDate => "Up to date".to_owned(),
-            UpdateState::Downloading(version) => format!("Downloading {version}…"),
-            UpdateState::Ready(version) => format!("{version} is ready"),
-            UpdateState::Installing(version) => format!("Installing {version}…"),
-            UpdateState::Failed(reason) => elide(reason, 44),
-        };
-        let x = if busy { layout.start } else { button.right() + 10.0 };
-        let shown = ui.painter().text(pos2(x, layout.y(VERSION_ROW)), Align2::LEFT_CENTER, &status, body(11.5), FAINT);
-        if let UpdateState::Failed(reason) = &monitor.update {
-            let response = ui.interact(shown, ui.scope_id().with("update-failure"), Sense::hover());
-            show_full_text(ui, &response, shown, &status, reason);
         }
     }
 
-    fn diagnostics_setting(&mut self, ui: &Ui, layout: &Layout, monitor: &Monitor) {
-        layout.label(ui, DIAGNOSTICS_ROW, "Diagnostics");
-        let button = layout.chip(layout.start, DIAGNOSTICS_ROW, 86.0);
-        let response = ui.interact(button, ui.scope_id().with("diagnostics"), Sense::click());
-        chip_painter(ui.painter(), button, "Copy details", false, response.hovered());
-        if response.clicked() {
-            ui.ctx().copy_text(diagnostics::report(monitor));
-            self.copied_at = Some(Instant::now());
-            ui.ctx().request_repaint_after(COPIED_NOTE_TIME);
+    fn upkeep_settings(&mut self, form: &mut Form, monitor: &Monitor) {
+        if form.switch("Check for updates", "", self.config.check_updates) {
+            self.config.check_updates = !self.config.check_updates;
+            let _ = self.commands.send(Command::SetAutomaticUpdates(self.config.check_updates));
+        }
+
+        let check = Some(("Check now", Command::CheckForUpdate));
+        let (status, action) = match &monitor.update {
+            UpdateState::Idle => (String::new(), check),
+            UpdateState::Checking => ("Checking…".to_owned(), None),
+            UpdateState::UpToDate => ("Up to date".to_owned(), check),
+            UpdateState::Downloading(version) => (format!("Downloading {version}…"), None),
+            UpdateState::Ready(version) => (format!("{version} is ready"), Some(("Install", Command::InstallUpdate))),
+            UpdateState::Installing(version) => (format!("Installing {version}…"), None),
+            UpdateState::Failed(reason) => (reason.clone(), check),
+        };
+        let version = format!("Version {}", update::CURRENT_VERSION);
+        if form.button(&version, &status, action.map(|(text, _)| text))
+            && let Some((_, command)) = action
+        {
+            let _ = self.commands.send(command);
         }
 
         let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_NOTE_TIME);
-        let note = if copied { "Copied, ready to paste" } else { "Hardware and sensor details, for reporting a problem" };
-        let note_pos = pos2(button.right() + 10.0, layout.y(DIAGNOSTICS_ROW));
-        ui.painter().text(note_pos, Align2::LEFT_CENTER, note, body(11.0), FAINT);
+        let hint = if copied { "Copied, ready to paste" } else { "Sensor details, for reporting a problem" };
+        if form.button("Diagnostics", hint, Some("Copy details")) {
+            form.ui.ctx().copy_text(diagnostics::report(monitor));
+            self.copied_at = Some(Instant::now());
+            form.ui.ctx().request_repaint_after(COPIED_NOTE_TIME);
+        }
     }
 }

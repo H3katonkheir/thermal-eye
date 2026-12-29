@@ -1,77 +1,103 @@
-//! Palette, fonts and small drawing helpers shared by the widget.
+//! Palette, type and drawing helpers shared by the widget.
+//!
+//! The chrome is neutral, so that colour always means something: how hot a part
+//! is, or which line on the graph belongs to it.
 
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
+use eframe::egui::epaint::RectShape;
+use eframe::egui::style::ScrollStyle;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    Align2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect,
-    Shape, Stroke, StrokeKind, Theme, Visuals, pos2, vec2,
+    Align, Align2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect,
+    Stroke, TextureHandle, TextureOptions, Theme, Visuals, pos2, vec2,
 };
 
 use crate::model::Kind;
 
-pub const TITLE_BG: Color32 = Color32::from_rgb(0x17, 0x17, 0x23);
-pub const BODY_BG: Color32 = Color32::from_rgb(0x23, 0x23, 0x34);
-pub const HOVER_BG: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x3f);
-pub const NESTED_BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x2d);
-pub const BUTTON_BG: Color32 = Color32::from_rgb(0x26, 0x26, 0x31);
-pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0x33, 0x33, 0x44);
-pub const BORDER: Color32 = Color32::from_rgb(0x36, 0x36, 0x48);
-pub const TRACK: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x4a);
-pub const GRID: Color32 = Color32::from_rgb(0x30, 0x30, 0x43);
-pub const TEXT: Color32 = Color32::from_rgb(0xee, 0xee, 0xf5);
-pub const MUTED: Color32 = Color32::from_rgb(0xa4, 0xa4, 0xb8);
-pub const FAINT: Color32 = Color32::from_rgb(0x74, 0x74, 0x8c);
-pub const PURPLE: Color32 = Color32::from_rgb(0x8b, 0x5c, 0xf6);
-pub const BLUE: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
-pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
-pub const PINK: Color32 = Color32::from_rgb(0xf4, 0x72, 0xb6);
-pub const YELLOW: Color32 = Color32::from_rgb(0xfa, 0xcc, 0x15);
-pub const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
-pub const RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
+// Surfaces, darkest first.
+/// Sunken areas: opened rows and the graph.
+pub const WELL: Color32 = Color32::from_rgb(0x0f, 0x0f, 0x15);
+pub const SURFACE: Color32 = Color32::from_rgb(0x16, 0x16, 0x1d);
+pub const HOVER: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x27);
+/// Buttons, and whatever is selected.
+pub const RAISED: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x36);
+pub const RAISED_HOVER: Color32 = Color32::from_rgb(0x38, 0x38, 0x45);
+/// The unfilled part of a bar.
+pub const TRACK: Color32 = Color32::from_rgb(0x2b, 0x2b, 0x36);
+/// Rules and grid lines, which only need to be there when looked for.
+pub const RULE: Color32 = Color32::from_rgb(0x26, 0x26, 0x30);
+/// Outlines that show a control's state, at 3:1 or better on every surface.
+pub const EDGE: Color32 = Color32::from_rgb(0x7f, 0x7f, 0x8d);
 
-/// Colours for individually graphed sensors, cycled in selection order.
+// Text, all at 4.5:1 or better on every surface.
+pub const TEXT: Color32 = Color32::from_rgb(0xf3, 0xf3, 0xf6);
+pub const SOFT: Color32 = Color32::from_rgb(0xc6, 0xc6, 0xd0);
+pub const MUTED: Color32 = Color32::from_rgb(0xa5, 0xa5, 0xb1);
+
+pub const AMBER: Color32 = Color32::from_rgb(0xf9, 0xad, 0x2f);
+pub const RED: Color32 = Color32::from_rgb(0xff, 0x5f, 0x55);
+/// The Windows close button, hovered.
+pub const CLOSE_HOVER: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
+
+// The type scale.
+pub const HERO: f32 = 20.0;
+pub const LARGE: f32 = 15.0;
+pub const MEDIUM: f32 = 13.0;
+pub const SMALL: f32 = 11.5;
+
+/// Colours for individually graphed sensors. Pale, so that they read as a second
+/// family next to the component colours.
 pub const SERIES: [Color32; 8] = [
-    Color32::from_rgb(0x22, 0xd3, 0xee),
-    Color32::from_rgb(0xfb, 0x92, 0x3c),
-    Color32::from_rgb(0xa3, 0xe6, 0x35),
-    Color32::from_rgb(0xe8, 0x79, 0xf9),
-    Color32::from_rgb(0xf8, 0x71, 0x71),
-    Color32::from_rgb(0x2d, 0xd4, 0xbf),
-    Color32::from_rgb(0xc0, 0x84, 0xfc),
-    Color32::from_rgb(0xfd, 0xe0, 0x47),
+    Color32::from_rgb(0xb6, 0xcd, 0x68),
+    Color32::from_rgb(0x80, 0x8d, 0xcf),
+    Color32::from_rgb(0xaa, 0xf0, 0xf4),
+    Color32::from_rgb(0xc2, 0x90, 0xac),
+    Color32::from_rgb(0x6f, 0xc5, 0xa1),
+    Color32::from_rgb(0x94, 0x96, 0x64),
+    Color32::from_rgb(0x4e, 0xb0, 0xcd),
+    Color32::from_rgb(0xbc, 0xf5, 0x9c),
 ];
 
+/// Graph colours, picked so that any two stay apart with every kind of colour
+/// vision, which takes different lightness as well as hue. None is near amber or
+/// red, which are kept for warnings.
 pub fn component_color(kind: Kind) -> Color32 {
     match kind {
-        Kind::Cpu => PURPLE,
-        Kind::Gpu => BLUE,
-        Kind::Memory => GREEN,
-        Kind::Storage => PINK,
-        Kind::System => YELLOW,
+        Kind::Cpu => Color32::from_rgb(0xa9, 0x8c, 0xf4),
+        Kind::Gpu => Color32::from_rgb(0x5b, 0xdc, 0xee),
+        Kind::Memory => Color32::from_rgb(0x57, 0xbb, 0x5e),
+        Kind::Storage => Color32::from_rgb(0xd8, 0x44, 0x97),
+        Kind::System => Color32::from_rgb(0x2d, 0x72, 0xd3),
     }
 }
 
-/// Colour of a temperature relative to the component's limits. Normal readings
-/// stay quiet, so colour on the page always means something needs attention.
-pub fn heat_text(value: f32, warn: f32, critical: f32) -> Color32 {
-    if value >= critical {
-        RED
-    } else if value >= warn {
-        AMBER
-    } else {
-        TEXT
-    }
+/// How a temperature sits against its component's limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Heat {
+    Normal,
+    Warm,
+    Critical,
 }
 
-pub fn heat_ring(value: f32, warn: f32, critical: f32) -> Color32 {
-    if value >= critical {
-        RED
-    } else if value >= warn {
-        AMBER
-    } else {
-        BLUE.lerp_to_gamma(PURPLE, (value / warn).clamp(0.0, 1.0).powi(2))
+impl Heat {
+    pub fn of(value: f32, warn: f32, critical: f32) -> Self {
+        if value >= critical {
+            Self::Critical
+        } else if value >= warn {
+            Self::Warm
+        } else {
+            Self::Normal
+        }
+    }
+
+    /// Normal readings stay quiet, so amber and red always mean something needs attention.
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Normal => TEXT,
+            Self::Warm => AMBER,
+            Self::Critical => RED,
+        }
     }
 }
 
@@ -80,7 +106,7 @@ pub mod icon {
     pub const PIN: char = '\u{E718}';
     pub const PINNED: char = '\u{E840}';
     pub const SETTINGS: char = '\u{E713}';
-    pub const RESET: char = '\u{E72C}';
+    pub const CLEAR: char = '\u{E74D}';
     pub const GRAPH: char = '\u{E9D2}';
     pub const MINIMIZE: char = '\u{E921}';
     pub const CLOSE: char = '\u{E8BB}';
@@ -88,6 +114,9 @@ pub mod icon {
     pub const FULL: char = '\u{E740}';
     pub const CHEVRON_RIGHT: char = '\u{E76C}';
     pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const WARNING: char = '\u{E7BA}';
+    pub const INFO: char = '\u{E946}';
+    pub const CHECK: char = '\u{E73E}';
 }
 
 pub fn body(size: f32) -> FontId {
@@ -98,10 +127,6 @@ pub fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("strong".into()))
 }
 
-pub fn title(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("title".into()))
-}
-
 pub fn icons(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
@@ -110,10 +135,23 @@ pub fn icons(size: f32) -> FontId {
 pub fn install_style(ctx: &Context) {
     ctx.set_theme(Theme::Dark);
     let mut visuals = Visuals::dark();
-    visuals.window_fill = TITLE_BG;
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.panel_fill = BODY_BG;
+    visuals.window_fill = RAISED;
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x52));
+    visuals.panel_fill = SURFACE;
+    visuals.override_text_color = Some(TEXT);
     ctx.set_visuals_of(Theme::Dark, visuals);
+    // Thin enough to pass beside the circles that put rows on the graph.
+    let scroll = ScrollStyle {
+        bar_width: 5.0,
+        floating_width: 3.0,
+        bar_outer_margin: 1.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        active_handle_opacity: 0.35,
+        interact_handle_opacity: 0.6,
+        ..ScrollStyle::floating()
+    };
+    ctx.style_mut_of(Theme::Dark, |style| style.spacing.scroll = scroll);
 }
 
 /// Uses the fonts Windows ships rather than bundling any. A missing font only
@@ -131,84 +169,116 @@ pub fn install_fonts(ctx: &Context) {
     };
     let segoe = add("segoe", &["segoeui.ttf"]);
     let semibold = add("semibold", &["seguisb.ttf", "segoeui.ttf"]);
-    let georgia = add("georgia", &["georgiab.ttf", "georgia.ttf"]);
     let symbols = add("symbols", &["SegoeIcons.ttf", "segmdl2.ttf"]);
 
     let chain = |first: Option<String>| first.into_iter().chain(fallback.iter().cloned()).collect::<Vec<_>>();
     fonts.families.insert(FontFamily::Proportional, chain(segoe));
     fonts.families.insert(FontFamily::Name("strong".into()), chain(semibold));
-    fonts.families.insert(FontFamily::Name("title".into()), chain(georgia));
     fonts.families.insert(FontFamily::Name("icons".into()), chain(symbols));
     ctx.set_fonts(fonts);
 }
 
-/// Small letter-spaced capitals, used for column headers.
-pub fn caps(painter: &Painter, pos: Pos2, align: Align2, text: &str, color: Color32) {
+pub fn glyph(painter: &Painter, center: Pos2, icon: char, size: f32, color: Color32) {
+    painter.text(center, Align2::CENTER_CENTER, icon.to_string(), icons(size), color);
+}
+
+/// Draws text standing on a baseline, so that sizes can share a line.
+pub fn write(painter: &Painter, pos: Pos2, align: Align, text: &str, font: FontId, color: Color32) -> Rect {
+    place(painter, pos, align, LayoutJob::simple_singleline(text.to_owned(), font, color))
+}
+
+/// A number that ends at `pos`, with its unit in a quieter tone so that the digits stand out.
+pub fn figure(painter: &Painter, pos: Pos2, text: &str, font: FontId, color: Color32) -> Rect {
+    let (number, unit) = text.split_at(text.rfind(|c: char| c.is_ascii_digit()).map_or(0, |last| last + 1));
     let mut job = LayoutJob::default();
-    let format = TextFormat {
-        font_id: strong(10.0),
-        color,
-        extra_letter_spacing: 0.9,
-        ..Default::default()
-    };
-    job.append(text, 0.0, format);
+    job.append(number, 0.0, TextFormat::simple(font.clone(), color));
+    job.append(unit, 0.0, TextFormat::simple(font, if color == TEXT { MUTED } else { color }));
+    place(painter, pos, Align::Max, job)
+}
+
+fn place(painter: &Painter, pos: Pos2, align: Align, job: LayoutJob) -> Rect {
     let galley = painter.layout_job(job);
-    let rect = align.anchor_size(pos, galley.size());
-    painter.galley(rect.min, galley, color);
+    let ascent = galley.rows.first().and_then(|row| row.glyphs.first()).map_or(0.0, |glyph| glyph.pos.y);
+    let corner = pos2(pos.x - galley.size().x * align.to_factor(), pos.y - ascent);
+    let rect = Rect::from_min_size(corner, galley.size());
+    painter.galley(corner, galley, TEXT);
+    rect
 }
 
-pub fn progress(painter: &Painter, rect: Rect, fraction: f32, color: Color32) {
-    painter.rect_filled(rect, rect.height() / 2.0, TRACK);
-    let fraction = fraction.clamp(0.0, 1.0);
-    if fraction > 0.0 {
-        let width = (rect.width() * fraction).max(rect.height());
-        let fill = Rect::from_min_size(rect.min, vec2(width, rect.height()));
-        painter.rect_filled(fill, rect.height() / 2.0, color);
-    }
+/// The baseline that puts capitals and digits of this size in the middle of `y`.
+pub fn baseline(y: f32, size: f32) -> f32 {
+    y + size * 0.35
 }
 
-const RING_BAR: f32 = 2.5;
-/// Track showing on each side of the ring's bar.
-const RING_EDGE: f32 = 1.0;
+/// The colours of a thermal camera, from cool to nearly too warm, as a texture for
+/// the temperature strips.
+pub fn heat_ramp(ctx: &Context) -> TextureHandle {
+    const STOPS: [(f32, Color32); 4] = [
+        (0.0, Color32::from_rgb(0x75, 0x72, 0xf0)),
+        (0.45, Color32::from_rgb(0x9f, 0x60, 0xea)),
+        (0.8, Color32::from_rgb(0xdc, 0x56, 0xa4)),
+        (1.0, Color32::from_rgb(0xf8, 0x8d, 0x66)),
+    ];
+    const STEPS: usize = 256;
+    let pixels = (0..STEPS)
+        .map(|step| {
+            let at = step as f32 / (STEPS - 1) as f32;
+            let next = STOPS.iter().position(|(stop, _)| at <= *stop).unwrap_or(STOPS.len() - 1).max(1);
+            let ((from, cool), (to, warm)) = (STOPS[next - 1], STOPS[next]);
+            cool.lerp_to_gamma(warm, (at - from) / (to - from))
+        })
+        .collect();
+    ctx.load_texture("heat", ColorImage::new([STEPS, 1], pixels), TextureOptions::LINEAR)
+}
 
-pub fn ring(painter: &Painter, center: Pos2, radius: f32, fraction: f32, color: Color32) {
-    // Both are drawn as paths on the same radius: a circle's own outline sits
-    // outside its radius, which would leave the bar poking out of the track.
-    let arc = |fraction: f32, steps: usize| -> Vec<Pos2> {
-        (0..=steps)
-            .map(|i| {
-                let angle = -FRAC_PI_2 + TAU * fraction * i as f32 / steps as f32;
-                center + radius * vec2(angle.cos(), angle.sin())
-            })
-            .collect()
+/// Where the strips start, in degrees Celsius: about as cool as a part gets.
+const COLD: f32 = 20.0;
+/// How far along a strip the warning is. The same on every strip, whatever the
+/// temperature, so that rows can be compared by how close each is to its own.
+const WARNING_AT: f32 = 0.8;
+
+/// The hottest reading against its component's own limits, like a thermometer on
+/// its side. A gap marks the warning, the strip ends at the critical limit, and a
+/// tick holds the peak.
+pub fn strip(painter: &Painter, rect: Rect, ramp: &TextureHandle, hot: Option<f32>, peak: Option<f32>, (warn, critical): (f32, f32)) {
+    let x = |temp: f32| {
+        // Limits read from a sensor can be anything, even the same.
+        let share = |low: f32, high: f32| ((temp - low) / (high - low).max(1.0)).clamp(0.0, 1.0);
+        rect.left() + rect.width() * (share(COLD, warn) * WARNING_AT + share(warn, critical) * (1.0 - WARNING_AT))
     };
-    // The track shows an even edge on both sides of the bar.
-    let mut track = arc(1.0, 64);
-    track.pop();
-    painter.add(Shape::closed_line(track, Stroke::new(RING_BAR + 2.0 * RING_EDGE, TRACK)));
+    let round = (rect.height() / 2.0).ceil() as u8;
+    let (left, right) = (CornerRadius { nw: round, sw: round, ..Default::default() }, CornerRadius { ne: round, se: round, ..Default::default() });
+    let warning = x(warn);
+    let (safe, danger) = (rect.with_max_x(warning - 1.0), rect.with_min_x(warning + 1.0));
+    painter.rect_filled(safe, left, TRACK);
+    painter.rect_filled(danger, right, AMBER.gamma_multiply(0.3));
 
-    let fraction = fraction.clamp(0.0, 1.0);
-    if fraction > 0.01 {
-        let steps = (fraction * 48.0).ceil() as usize + 1;
-        painter.add(Shape::line(arc(fraction, steps), Stroke::new(RING_BAR, color)));
+    let Some(hot) = hot else { return };
+    let end = x(hot).max(rect.left() + rect.height());
+    match Heat::of(hot, warn, critical) {
+        Heat::Normal => {
+            // The colours run from the cold end to the warning.
+            let fill = safe.with_max_x(end.min(safe.right()));
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(fill.width() / safe.width(), 1.0));
+            painter.add(RectShape::filled(fill, CornerRadius::from(rect.height() / 2.0), Color32::WHITE).with_texture(ramp.id(), uv));
+        }
+        heat => {
+            painter.rect_filled(safe, left, heat.color());
+            painter.rect_filled(danger.with_max_x(end.max(danger.left() + 1.0)), if end < rect.right() { CornerRadius::ZERO } else { right }, heat.color());
+        }
+    }
+    if let Some(peak) = peak.filter(|peak| peak.round() > hot.round()) {
+        let tick = Rect::from_center_size(pos2(x(peak).min(rect.right() - 1.0), rect.center().y), vec2(2.0, rect.height() + 5.0));
+        painter.rect_filled(tick, 1.0, Heat::of(peak, warn, critical).color());
     }
 }
 
-/// A checkable pill. `on` controls the fill.
-pub fn chip_painter(painter: &Painter, rect: Rect, text: &str, on: bool, hovered: bool) {
-    let fill = match (on, hovered) {
-        (true, _) => PURPLE.gamma_multiply(0.32),
-        (false, true) => BUTTON_HOVER,
-        (false, false) => BUTTON_BG,
-    };
-    painter.rect_filled(rect, 5.0, fill);
-    if on {
-        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, PURPLE.gamma_multiply(0.7)), StrokeKind::Inside);
+/// How busy something is. Neutral, because being busy is not a problem.
+pub fn meter(painter: &Painter, rect: Rect, percent: f32) {
+    let round = rect.height() / 2.0;
+    painter.rect_filled(rect, round, TRACK);
+    if percent > 0.0 {
+        let width = (rect.width() * (percent / 100.0).min(1.0)).max(rect.height());
+        painter.rect_filled(Rect::from_min_size(rect.min, vec2(width, rect.height())), round, SOFT);
     }
-    let color = if on { TEXT } else { MUTED };
-    painter.text(rect.center(), Align2::CENTER_CENTER, text, strong(11.0), color);
-}
-
-pub fn point_at(rect: Rect, x: f32, y: f32) -> Pos2 {
-    pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height())
 }

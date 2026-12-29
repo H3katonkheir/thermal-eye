@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    ITaskbarList, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
-    TaskbarList,
+    ITaskbarList, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -36,7 +36,7 @@ use windows::core::{PCWSTR, w};
 use crate::app::ThermalEye;
 use crate::config::{self, Config};
 use crate::model::Monitor;
-use crate::theme::{TITLE_BG, heat_text};
+use crate::theme::{Heat, SURFACE};
 
 /// Clicks on the icon arrive as this message.
 const ICON_EVENT: u32 = WM_APP + 1;
@@ -44,6 +44,8 @@ const ICON_EVENT: u32 = WM_APP + 1;
 const REFRESH: u32 = WM_APP + 2;
 /// Removes the icon and ends the thread. Sent as the app closes.
 const QUIT: u32 = WM_APP + 3;
+/// The widget went out of sight for the first time, so say where to find it.
+const EXPLAIN: u32 = WM_APP + 4;
 const TICK: Duration = Duration::from_secs(1);
 const MENU_OPEN: usize = 1;
 const MENU_EXIT: usize = 2;
@@ -53,8 +55,6 @@ const FONT: PCWSTR = w!("Segoe UI");
 /// Average character widths to try, as percentages of the font size, from the
 /// font's own proportions to fairly condensed.
 const NARROWING: [i32; 4] = [0, 44, 40, 36];
-/// Longest tooltip the shell accepts, less its terminating zero.
-const TIP_LIMIT: usize = 127;
 
 /// What the tray thread needs to know from the settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +135,16 @@ impl Tray {
         true
     }
 
+    /// The icon is all that is left of the widget when it is minimised or hidden.
+    pub fn is_only_way_back(&self, config: &Config) -> bool {
+        config.hide_taskbar_button && self.icon_shown.load(Ordering::Relaxed)
+    }
+
+    /// Shows a Windows notification on how to bring the widget back.
+    pub fn explain(&self) {
+        let _ = unsafe { PostMessageW(Some(to_hwnd(self.window)), EXPLAIN, WPARAM(0), LPARAM(0)) };
+    }
+
     /// Passes on setting changes, called every frame.
     pub fn sync(&self, config: &Config) {
         let next = Settings::of(config);
@@ -183,7 +193,7 @@ fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
         let Some(now) = monitor.latest(component.high) else { continue };
         tip.push_str(&format!("\n{} {}", component.title, ThermalEye::format_temp(settings.fahrenheit, now)));
         if hottest.is_none_or(|(high, _)| now > high) {
-            hottest = Some((now, heat_text(now, component.warn, component.critical)));
+            hottest = Some((now, Heat::of(now, component.warn, component.critical).color()));
         }
     }
     let face = hottest.map(|(value, color)| {
@@ -257,9 +267,7 @@ impl State {
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         data.uCallbackMessage = ICON_EVENT;
         data.hIcon = self.icon.as_ref().map(|drawn| drawn.handle).unwrap_or_default();
-        for (slot, unit) in data.szTip.iter_mut().zip(next.tip.encode_utf16().take(TIP_LIMIT)) {
-            *slot = unit;
-        }
+        copy_text(&next.tip, &mut data.szTip);
         let action = if self.shown.is_some() { NIM_MODIFY } else { NIM_ADD };
         // Adding fails while Explorer is still starting, as at sign-in. The next
         // tick tries again.
@@ -269,6 +277,16 @@ impl State {
             self.shown = None;
         }
         self.icon_shown.store(self.shown.is_some(), Ordering::Relaxed);
+    }
+
+    fn explain(&self) {
+        let mut data = self.data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_RESPECT_QUIET_TIME;
+        copy_text("Thermal Eye is in the tray", &mut data.szInfoTitle);
+        let text = "Click the temperature by the clock to bring it back. If you can't see it, look under ^.";
+        copy_text(text, &mut data.szInfo);
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     /// Hides the widget's taskbar button while set to and the icon is there to bring
@@ -313,6 +331,12 @@ impl State {
             let _ = unsafe { DestroyIcon(drawn.handle) };
         }
     }
+}
+
+/// Fills a shell text field, shortened if need be so that it still ends with a zero.
+fn copy_text(text: &str, field: &mut [u16]) {
+    let room = field.len() - 1;
+    field.iter_mut().zip(text.encode_utf16().take(room)).for_each(|(slot, unit)| *slot = unit);
 }
 
 fn create_window() -> Option<HWND> {
@@ -364,8 +388,9 @@ fn taskbar_created() -> u32 {
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_TIMER | REFRESH => with_state(State::refresh),
+        EXPLAIN => with_state(|state| state.explain()),
         ICON_EVENT => match lparam.0 as u32 {
-            WM_LBUTTONUP => open_main_window(),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => open_main_window(),
             WM_RBUTTONUP => show_menu(window),
             _ => {}
         },
@@ -483,9 +508,9 @@ fn tile(text: &str, color: Color32, size: i32) -> Option<Vec<u8>> {
             let mix = |back: u8, front: u8| (back as f32 + (front as f32 - back as f32) * ink).round() as u8;
             let alpha = tile.max(ink);
             pixels.extend([
-                mix(TITLE_BG.b(), color.b()),
-                mix(TITLE_BG.g(), color.g()),
-                mix(TITLE_BG.r(), color.r()),
+                mix(SURFACE.b(), color.b()),
+                mix(SURFACE.g(), color.g()),
+                mix(SURFACE.r(), color.r()),
                 (alpha * 255.0).round() as u8,
             ]);
         }

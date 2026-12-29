@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- New look. Each row has larger numbers over a bar that fills as its hottest
+  sensor nears that part's own limits, in place of the ring. The window is
+  narrower, and an opened CPU row takes less than half the room it did.
+- A part that runs hot says so in words, or with an icon in the compact view.
+  Before, only the colour changed.
+- The graph gives temperatures and usage a scale each, so usage lines are no
+  longer dashed. Temperatures above 100° stay in view, lines are named where
+  they end, and a part's limit appears once the part comes near it.
+- Graph colours stay apart for colour-blind eyes, and taking a row off the graph
+  no longer changes the colours of the others. **Hot** and **Avg** now apply to
+  single sensors too.
+- Cores show side by side under their die, filling up with their usage. With the
+  graph open, click one to graph it.
+- The button that clears the history is a bin instead of a refresh arrow, keeps
+  the current readings, and offers **Undo** for ten seconds.
+- Settings are grouped, with switches that work from anywhere on their row.
+- A window in a corner of the screen makes room to grow, and goes back after.
+- The first time the window goes to the tray, a notification says where it is.
+- Everything works from the keyboard and with screen readers such as Narrator.
+- Small text is easier to read, and small buttons are easier to hit.
+
 ## v0.3.4 (2026-12-16)
 
 - **Start minimised** in Settings, off at first, opens the window minimised:

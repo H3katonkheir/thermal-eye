@@ -1,11 +1,14 @@
 //! The few window behaviours that need Win32 directly.
 
+use eframe::egui::{Rect, pos2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -59,17 +62,27 @@ pub fn is_on_screen(position: [f32; 2]) -> bool {
     !unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONULL) }.is_invalid()
 }
 
-/// The window's top-left corner, or `None` while it is minimised.
-pub fn position(window: &impl HasWindowHandle) -> Option<[f32; 2]> {
+/// The window, and the part of its screen that the taskbar leaves free.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub window: Rect,
+    pub screen: Rect,
+}
+
+/// Where the window is, or `None` while it is minimised.
+pub fn place(window: &impl HasWindowHandle) -> Option<Place> {
     let hwnd = hwnd(window)?;
     let mut rect = RECT::default();
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
         if IsIconic(hwnd).as_bool() {
             return None;
         }
         GetWindowRect(hwnd, &mut rect).ok()?;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).ok().ok()?;
     }
-    Some([rect.left as f32, rect.top as f32])
+    let area = |r: RECT| Rect::from_min_max(pos2(r.left as f32, r.top as f32), pos2(r.right as f32, r.bottom as f32));
+    Some(Place { window: area(rect), screen: area(monitor.rcWork) })
 }
 
 pub fn move_to(window: &impl HasWindowHandle, position: [f32; 2]) {

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" width="602" alt="Thermal Eye showing temperatures and usage for each component, above a history graph">
+  <img src="assets/screenshot.png" width="602" alt="Thermal Eye showing the temperatures and usage of each component, above a history graph">
 </p>
 
 ## What it does
@@ -22,9 +22,10 @@
 - **Every component in one place:** average temperature, the hottest and coolest
   sensors now and over time, and current usage, for your CPU, graphics card, RAM,
   drives and motherboard. Each drive also shows its used and free space.
-- **History graph:** use the dot at the end of a row to plot it, from whole components
-  down to a single core or sensor, over anything from the last minute to the last 24 hours.
-- **Every core:** open the CPU row to see each core's clock, power, peak, low and usage,
+- **History graph:** click the circle at the end of a row to put it on the graph, from
+  whole components down to a single core or sensor, over anything from the last minute to
+  the last 24 hours. Point at the graph to read out any moment.
+- **Every core:** open the CPU row to see how busy each core is, with its clock and power,
   grouped by die.
 - **Compact view:** a small window that stays out of the way, and can stay on top.
 - **In the tray:** the hottest reading sits by the clock, coloured the same way, with
@@ -34,14 +35,14 @@
   off the taskbar; turn **Hide taskbar button** off to give it a button too. With
   **Close to tray** on, the close button hides the window instead, and **Exit** in the
   icon's menu quits. **Start minimised** opens it out of the way at launch.
-- **Warnings at a glance:** readings turn amber or red as they near each part's limits.
-  Hover over a component's ring to see where those limits are.
+- **Warnings at a glance:** the bar in each row fills up as its hottest sensor nears that
+  part's own limits. Past them, the readings turn amber or red and the row says so.
 - **Updates itself:** one click to install a new version.
 
 <p align="center">
   <img src="assets/screenshot-compact.png" width="336" alt="The compact view of Thermal Eye">
   &nbsp;&nbsp;
-  <img src="assets/screenshot-cores.png" width="336" alt="The CPU row opened to show every core">
+  <img src="assets/screenshot-cores.png" width="336" alt="The CPU row opened to show the usage, clock and power of every core">
 </p>
 
 ## Installing
@@ -75,16 +76,20 @@ in case other apps use it, and can be removed the same way.
 | **Min** | The coolest any of its sensors got during the selected span |
 | **Usage** | Usage right now |
 
+The bar under the temperatures shows how close the hottest sensor is to that part's own
+limits. The amber stretch at the end is where its warning starts, and the small mark is
+the highest it got during the selected span. Hover over the bar for the figures.
+
 The span selector, from Live to 24h, controls Max, Min and the graph together. Live has
-no span, so Max and Min are left out. Avg
-always shows; the others can be turned on or off under **Show columns** in Settings
-(Hot and Max are on at first), and the window narrows to match.
-History is kept in memory, so it starts again when the app closes.
+no span, so Max and Min are left out. Avg always shows; the others can be turned on or off
+under **Columns** in Settings (Hot and Max are on at first), and the window narrows to
+match. History is kept in memory, so it starts again when the app closes. To start it
+again yourself, click the bin after the spans. **Undo** takes its place for ten seconds.
 
 - **CPU temperature:** Hot and Max include Tctl, the value your fans follow. Avg uses only
   the die sensors, because Tctl can read well above them.
 - **Core temperature:** Ryzen CPUs report temperature per die rather than per core, so
-  it appears on the CCD rows, and core rows show clock, power and usage instead.
+  it appears on the CCD rows, and each core shows its usage, clock and power instead.
 - **Clock speeds:** these are effective clocks, so idle cores read in MHz.
 - **Core usage:** the mean of the core's two threads, so one busy thread reads about 50%.
 - **Drive usage:** how busy the drive is reading and writing, as in Task Manager. The
@@ -93,6 +98,10 @@ History is kept in memory, so it starts again when the app closes.
   figures so that row doesn't just repeat the CPU. Boards the app has no labels for
   show generic names such as `Temperature 1`.
 - **Fans:** headers reading 0 RPM are hidden, since most have nothing plugged in.
+
+Everything also works from the keyboard: Tab moves between the controls, Space or Enter
+presses them, and Esc leaves Settings. Screen readers such as Narrator can read out every
+row.
 
 ## Updates
 

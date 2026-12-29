@@ -18,7 +18,7 @@ impl Default for Metrics {
     }
 }
 
-/// The temperature columns that can be hidden to save room. AVG always shows.
+/// The temperature columns that can be hidden to save room. Avg always shows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Columns {
@@ -47,14 +47,14 @@ pub struct Config {
     pub graph_open: bool,
     /// The note under the graph on how to choose its lines has been closed.
     pub graph_tip_dismissed: bool,
-    /// Span of the MAX and MIN figures, and of the graph.
+    /// Span of the Max and Min figures, and of the graph.
     pub window_seconds: u32,
     /// Components showing their sensors.
     pub expanded: Vec<String>,
     /// Components and sensors drawn on the graph.
     pub graphed: Vec<String>,
     pub metrics: Metrics,
-    /// Renamed from `columns` when MIN and MAX changed meaning, so old choices are not misread.
+    /// Renamed from `columns` when Min and Max changed meaning, so old choices are not misread.
     #[serde(rename = "temperature_columns")]
     pub columns: Columns,
     pub hidden: Vec<String>,
@@ -64,6 +64,8 @@ pub struct Config {
     pub close_to_tray: bool,
     /// Keep the open widget off the taskbar, leaving the tray icon as its button.
     pub hide_taskbar_button: bool,
+    /// The first time the widget went to the tray, a notification said where to find it.
+    pub tray_explained: bool,
     /// Open minimised at launch, as the Minimise button would.
     pub start_minimized: bool,
     /// Look for new versions at launch and once a day.
@@ -90,6 +92,7 @@ impl Default for Config {
             tray_icon: true,
             close_to_tray: false,
             hide_taskbar_button: true,
+            tray_explained: false,
             start_minimized: false,
             check_updates: true,
             seen_version: None,
@@ -130,6 +133,17 @@ pub fn toggle(list: &mut Vec<String>, key: &str) {
             list.remove(index);
         }
         None => list.push(key.to_owned()),
+    }
+}
+
+/// Like `toggle`, but a removed key leaves its place empty for the next one, so
+/// that the others keep theirs. Their colours on the graph depend on it.
+pub fn toggle_place(list: &mut Vec<String>, key: &str) {
+    let place = |wanted: &str| list.iter().position(|item| item == wanted);
+    match (place(key), place("")) {
+        (Some(taken), _) => list[taken].clear(),
+        (None, Some(empty)) => list[empty] = key.to_owned(),
+        (None, None) => list.push(key.to_owned()),
     }
 }
 

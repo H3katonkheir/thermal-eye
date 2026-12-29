@@ -171,8 +171,10 @@ impl ThermalEye {
             let live = if reading.needs_span() { ".\nLive has no span, so it leaves this out" } else { "" };
             format!("{}{live}", reading.help())
         };
-        let chips: Vec<_> =
-            optional.iter().map(|reading| (reading.title(), reading.setting(columns).is_some_and(|on| *on), help(*reading))).collect();
+        let chips: Vec<_> = optional
+            .iter()
+            .map(|reading| (reading.title(), reading.setting(columns).is_some_and(|on| *on), help(*reading)))
+            .collect();
         let hint = if self.config.window_seconds == SPANS[0].1 { "Live leaves out Max and Min" } else { "Avg always shows" };
         if let Some(on) = form.chips("Columns", hint, &chips).and_then(|clicked| optional[clicked].setting(columns)) {
             *on = !*on;

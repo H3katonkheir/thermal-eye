@@ -5,24 +5,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, Context, FontId, Key, Pos2, Rangef, Rect, Response, Role, ScrollArea, Sense, Stroke, StrokeKind,
-    TextureFilter, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel, pos2, vec2,
+    self, Align, Color32, ColorImage, Context, FontId, Key, Pos2, Rangef, Rect, Response, Role, ScrollArea, Sense, Stroke,
+    StrokeKind, TextureFilter, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel, pos2, vec2,
 };
 
 use crate::bridge::Command;
 use crate::config::{self, Config};
 use crate::controls::*;
-use crate::graph::{self, Limit, Line, Measure, Plot};
-use crate::history::{Series, Stats};
+use crate::graph::{self, Line, Measure, Plot, Threshold};
+use crate::history::Series;
 use crate::logo;
 use crate::manifest;
-use crate::model::{Component, Core, Extra, Kind, Link, Monitor, Row, Unit, UpdateState};
+use crate::model::{Closest, Component, Core, Extra, Kind, Limit, Link, Monitor, Row, Unit, UpdateState};
 use crate::theme::*;
 use crate::tray::Tray;
 use crate::update;
 use crate::window::{self, Place};
 
-pub const INITIAL_HEIGHT: f32 = 294.0;
+pub const INITIAL_HEIGHT: f32 = 300.0;
 
 const NOTICE_H: f32 = 40.0;
 const GRAPH_CONTROLS_H: f32 = 40.0;
@@ -43,11 +43,8 @@ const SPANS: [(&str, u32, f32); 7] = [
     ("24h", 86400, 31.0),
 ];
 const LEAST_GRAPH_SECONDS: u32 = 60;
-/// How near its warning a component has to come for the graph to mark its limits, in °C.
+/// How near its warning a sensor has to come for the graph to mark its limits, in °C.
 const LIMIT_MARGIN: f32 = 5.0;
-/// How long a warning stays after the last hot reading, so that a temperature
-/// hovering around a limit does not make it flicker.
-const WARNING_HOLD: u32 = 10;
 const COPIED_NOTE_TIME: Duration = Duration::from_secs(3);
 const UNDO_TIME: Duration = Duration::from_secs(10);
 
@@ -131,7 +128,7 @@ struct Sizes {
 
 const FULL: Sizes = Sizes {
     title_h: 38.0,
-    header_h: 28.0,
+    header_h: 34.0,
     row_h: 44.0,
     baseline: 22.0,
     strips_y: 33.0,
@@ -150,7 +147,7 @@ const FULL: Sizes = Sizes {
 
 const COMPACT: Sizes = Sizes {
     title_h: 36.0,
-    header_h: 18.0,
+    header_h: 27.0,
     row_h: 30.0,
     baseline: 17.5,
     strips_y: 24.5,
@@ -281,6 +278,11 @@ impl ThermalEye {
 
     fn temp(&self, celsius: f32) -> String {
         Self::format_temp(self.config.fahrenheit, celsius)
+    }
+
+    /// Doesn't pass off what is usual as something the part says itself.
+    pub(crate) fn format_limit(fahrenheit: bool, limit: Limit) -> String {
+        format!("limit {}{}", if limit.typical { "about " } else { "" }, Self::format_temp(fahrenheit, limit.max))
     }
 
     fn is_graphed(&self, key: &str) -> bool {
@@ -437,12 +439,6 @@ impl ThermalEye {
         };
         // One sensor is its own hottest and average, so it takes whichever shows.
         let single = if metrics.high { Some(Measure::Hot) } else { metrics.avg.then_some(Measure::Avg) };
-        let row_lines = |row: &Row, name: &str| {
-            let color = self.series_color(&row.key);
-            let temp = row.temp.zip(single).map(|(id, measure)| line(&row.key, name, color, measure, id));
-            let usage = row.usage.filter(|_| metrics.usage).map(|id| line(&row.key, name, color, Measure::Usage, id));
-            [temp, usage]
-        };
 
         let mut lines: Vec<Option<Line>> = Vec::new();
         for component in self.visible(monitor) {
@@ -454,32 +450,46 @@ impl ThermalEye {
                 lines.push(metrics.high.then(|| of(Measure::Hot, component.high)));
                 lines.push(component.usage.filter(|_| metrics.usage).map(|id| of(Measure::Usage, id)));
             }
-            for row in component.rows.iter().filter(|row| self.is_graphed(&row.key)) {
-                lines.extend(row_lines(row, &row.label));
-            }
-            for die in &component.dies {
-                if self.is_graphed(&die.row.key) {
-                    lines.extend(row_lines(&die.row, &die.row.label));
-                }
-                for core in die.cores.iter().filter(|core| metrics.usage && self.is_graphed(&core.key)) {
-                    lines.push(Some(line(&core.key, &core.label, self.series_color(&core.key), Measure::Usage, core.usage)));
-                }
+            for part in component.parts().filter(|part| self.is_graphed(part.key)) {
+                let of = |measure: Measure, id: usize| line(part.key, part.label, self.series_color(part.key), measure, id);
+                lines.push(part.temp.zip(single).map(|(id, measure)| of(measure, id)));
+                lines.push(part.usage.filter(|_| metrics.usage).map(|id| of(Measure::Usage, id)));
             }
         }
         lines.into_iter().flatten().collect()
     }
 
-    /// For each component on the graph, the highest of its limits that it came near.
-    fn graph_limits(&self, monitor: &Monitor, seconds: u32) -> Vec<Limit> {
-        let graphed = self.visible(monitor).into_iter().filter(|component| self.is_graphed(&component.key));
-        let limits = graphed.filter_map(|component| {
-            let highest = monitor.stats(component.high, seconds).high?;
-            let limits = [(component.critical, "limit", RED), (component.warn, "warning", AMBER)];
-            let (celsius, what, color) = limits.into_iter().find(|(celsius, ..)| highest >= celsius - LIMIT_MARGIN)?;
-            let name = format!("{} {what} {}", component.title, self.temp(celsius));
-            Some(Limit { name, value: Self::degrees(self.config.fahrenheit, celsius), color })
-        });
-        limits.collect()
+    /// The limit or else the warning that each thing on the graph came near.
+    fn graph_thresholds(&self, monitor: &Monitor, seconds: u32) -> Vec<Threshold> {
+        let peak = |id: usize| Some((monitor.stats(id, seconds).high?, monitor.limit(id)?));
+        let mut peaks = Vec::new();
+        for component in self.visible(monitor) {
+            if self.is_graphed(&component.key) {
+                // Its line is as high as whichever sensor is hottest.
+                let hottest = component.probes.iter().filter_map(|probe| peak(probe.temp)).max_by(|a, b| a.0.total_cmp(&b.0));
+                peaks.extend(hottest.map(|peak| (component.title.as_str(), peak)));
+            }
+            let parts = component.parts().filter(|part| self.is_graphed(part.key));
+            peaks.extend(parts.filter_map(|part| Some((part.label, peak(part.temp?)?))));
+        }
+
+        let fahrenheit = self.config.fahrenheit;
+        let mut thresholds: Vec<Threshold> = Vec::new();
+        for (name, (celsius, limit)) in peaks {
+            let (at, what, color) = if celsius >= limit.max - LIMIT_MARGIN {
+                (limit.max, Self::format_limit(fahrenheit, limit), RED)
+            } else if celsius >= limit.warn - LIMIT_MARGIN {
+                (limit.warn, format!("warning {}", self.temp(limit.warn)), AMBER)
+            } else {
+                continue;
+            };
+            let value = Self::degrees(fahrenheit, at);
+            // Sensors of one part mostly share theirs.
+            if !thresholds.iter().any(|threshold| threshold.value == value) {
+                thresholds.push(Threshold { name: format!("{name} {what}"), value, color });
+            }
+        }
+        thresholds
     }
 
     fn graph_panel(&mut self, ui: &mut Ui, grid: &Grid, monitor: &Monitor) {
@@ -512,7 +522,8 @@ impl ThermalEye {
             } else {
                 "Turn on Avg, Hot or Usage to see their lines."
             },
-            limits: self.graph_limits(monitor, seconds),
+            thresholds: self.graph_thresholds(monitor, seconds),
+            fahrenheit: self.config.fahrenheit,
             seconds,
             pointed: self.pointed.as_deref().filter(|key| self.is_graphed(key)),
         };
@@ -716,41 +727,6 @@ fn current_notice(monitor: &Monitor, compact: bool) -> Option<Notice> {
         UpdateState::Installing(version) => Some(Notice::new(false, format!("Installing {version}…"), None)),
         _ => None,
     })
-}
-
-fn text_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
-    ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x
-}
-
-/// Shortens text with an ellipsis until it fits `max_width` as drawn in `font`.
-fn fit_text(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> String {
-    if text_width(ui, text, font) <= max_width {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let cut = |kept: usize| format!("{}…", chars[..kept].iter().collect::<String>().trim_end());
-    // The most characters that still fit with the ellipsis.
-    let (mut fits, mut too_many) = (0, chars.len());
-    while too_many - fits > 1 {
-        let middle = (fits + too_many) / 2;
-        if text_width(ui, &cut(middle), font) <= max_width {
-            fits = middle;
-        } else {
-            too_many = middle;
-        }
-    }
-    cut(fits)
-}
-
-/// Writes text, shortened to `max_width`. Pointing at shortened text shows all of
-/// it. Returns the area it takes.
-fn fitted(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32, max_width: f32) -> Rect {
-    let shown = fit_text(ui, text, &font, max_width);
-    let rect = write(ui.painter(), pos, Align::Min, &shown, font, color);
-    if shown != text {
-        explain(ui, rect, text, text);
-    }
-    rect
 }
 
 #[path = "app_table.rs"]

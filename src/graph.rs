@@ -1,9 +1,11 @@
 //! The history plot: temperatures and usage in lanes of their own, over the same span.
 
 use eframe::egui::epaint::{BandPoint, BandShape};
-use eframe::egui::{Align, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{
+    Align, Align2, Color32, CornerRadius, Painter, Pos2, Rangef, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+};
 
-use crate::controls::{describe, toggle_button};
+use crate::controls::{describe, fit_text, text_width, toggle_button};
 use crate::theme::*;
 
 /// What a line shows, in the order the table has it.
@@ -60,7 +62,7 @@ pub struct Line {
 }
 
 /// A temperature worth staying under.
-pub struct Limit {
+pub struct Threshold {
     pub name: String,
     pub value: f32,
     pub color: Color32,
@@ -70,22 +72,23 @@ pub struct Plot<'a> {
     pub lines: Vec<Line>,
     /// Shown while there are no lines.
     pub hint: &'a str,
-    pub limits: Vec<Limit>,
+    pub thresholds: Vec<Threshold>,
+    pub fahrenheit: bool,
     pub seconds: u32,
     /// The row being pointed at, if it is on the graph.
     pub pointed: Option<&'a str>,
 }
 
 const LEFT_AXIS: f32 = 42.0;
-/// Room for the names at the ends of the lines.
-const RIGHT_AXIS: f32 = 56.0;
+/// The least and most room for the names at the ends of the lines, and what is around them.
+const NAMES: Rangef = Rangef { min: 44.0, max: 100.0 };
+const NAME_LEFT: f32 = 10.0;
+const NAME_RIGHT: f32 = 2.0;
 const TIME_AXIS: f32 = 22.0;
 const TOP: f32 = 8.0;
-const LANE_GAP: f32 = 16.0;
+const LANE_GAP: f32 = 14.0;
 /// Share of the height that usage takes when both lanes show.
-const USAGE_SHARE: f32 = 0.28;
-/// Below this many degrees the axis would blow up noise into drama.
-const LEAST_RANGE: f32 = 30.0;
+const USAGE_SHARE: f32 = 0.25;
 const LABEL_H: f32 = 13.0;
 pub const TOOLTIP_ROWS: usize = 12;
 
@@ -124,12 +127,12 @@ impl Lane {
     }
 }
 
-/// Round bounds for an axis that covers `low` to `high`, and the step between its rules.
-fn axis(low: f32, high: f32) -> (f32, f32, f32) {
-    let spare = ((LEAST_RANGE - (high - low)) / 2.0).max(0.0);
-    let (low, high) = (low - spare, high + spare);
-    let step = [5.0, 10.0, 20.0, 25.0, 50.0].into_iter().find(|step| (high - low) / step <= 4.5).unwrap_or(100.0);
-    ((low / step).floor() * step, (high / step).ceil() * step, step)
+/// The bounds of the temperature axis, and the step between its rules. They stay the
+/// same, so that height always means heat, unless a reading falls outside.
+fn axis(fahrenheit: bool, least: f32, most: f32) -> (f32, f32, f32) {
+    let (low, high, step) = if fahrenheit { (60.0, 220.0, 40.0) } else { (20.0, 100.0, 20.0) };
+    let steps = |beyond: f32| (beyond / step).ceil().max(0.0);
+    (low - steps(low - least) * step, high + steps(most - high) * step, step)
 }
 
 /// Marks along the time axis, in seconds before now, at round distances.
@@ -157,9 +160,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
     // The rows read out what the lines end at, so the name is enough here.
     describe(&response, Role::Image, &format!("Graph of the last {}", age(plot.seconds)), None);
     let painter = ui.painter().with_clip_rect(rect);
+    let names = plot.lines.iter().map(|line| text_width(ui, &line.name, &body(SMALL)).ceil()).fold(0.0, f32::max);
+    let right_axis = NAME_LEFT + NAMES.clamp(names) + NAME_RIGHT;
     let area = Rect::from_min_max(
         pos2(rect.left() + LEFT_AXIS, rect.top() + TOP),
-        pos2(rect.right() - RIGHT_AXIS, rect.bottom() - TIME_AXIS),
+        pos2(rect.right() - right_axis, rect.bottom() - TIME_AXIS),
     );
     if plot.lines.is_empty() {
         painter.text(rect.center(), Align2::CENTER_CENTER, plot.hint, body(MEDIUM), MUTED);
@@ -187,6 +192,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
         lane.rule(&painter, 100.0, Some("100%".to_owned()));
     }
 
+    if let Some(lane) = temperatures {
+        draw_thresholds(&painter, lane, plot);
+    }
     // Usage goes underneath, and whatever is pointed at goes on top.
     let is_pointed = |line: &Line| plot.pointed == Some(line.key.as_str());
     for on_top in [false, true] {
@@ -196,10 +204,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
             draw_line(&painter, lane, line, if faded { line.color.gamma_multiply(0.22) } else { line.color });
         }
     }
-    if let Some(lane) = temperatures {
-        draw_limits(&painter, lane, &plot.limits);
-    }
-    name_ends(&painter, &lanes, plot);
+    name_ends(ui, &painter, &lanes, plot);
 
     if let Some(pointer) = response.hover_pos().filter(|pos| area.expand2(vec2(0.0, 6.0)).contains(*pos)) {
         hover(&painter, rect, area, &lanes, pointer, plot);
@@ -216,14 +221,16 @@ fn lanes(area: Rect, plot: &Plot) -> [Option<Lane>; 2] {
     let has = |usage: bool| of(usage).next().is_some();
     let split = area.bottom() - (area.height() * USAGE_SHARE).round();
     let (upper, lower) = if has(false) && has(true) {
-        (Rect::from_min_max(area.min, pos2(area.right(), split - LANE_GAP)), Rect::from_min_max(pos2(area.left(), split), area.max))
+        (
+            Rect::from_min_max(area.min, pos2(area.right(), split - LANE_GAP)),
+            Rect::from_min_max(pos2(area.left(), split), area.max),
+        )
     } else {
         (area, area)
     };
     let values = of(false).flat_map(|line| line.points.iter().copied()).filter(|value| !value.is_nan());
     let (least, most) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), v| (low.min(v), high.max(v)));
-    // Before the first reading there is nothing to scale to.
-    let (low, high, step) = if least <= most { axis(least, most) } else { axis(30.0, 60.0) };
+    let (low, high, step) = axis(plot.fahrenheit, least, most);
     [
         has(false).then_some(Lane { rect: upper, low, high, step }),
         has(true).then_some(Lane { rect: lower, low: 0.0, high: 100.0, step: 50.0 }),
@@ -240,28 +247,40 @@ fn draw_line(painter: &Painter, lane: &Lane, line: &Line, color: Color32) {
     }
 }
 
-/// Dashed lines at the limits that are in view, each named above its left end,
-/// where it only ever covers the oldest readings.
-fn draw_limits(painter: &Painter, lane: &Lane, limits: &[Limit]) {
+/// Dashed lines at the thresholds in view, drawn before the readings, which matter more.
+/// Each has its name above it or else below, as far left as that is clear of the readings.
+fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) {
+    let readings = plot.lines.iter().filter(|line| line.measure != Measure::Usage).flat_map(|line| lane.runs(&line.points));
+    let readings: Vec<Rect> =
+        readings.flat_map(|run| run.windows(2).map(|ends| Rect::from_two_pos(ends[0], ends[1])).collect::<Vec<_>>()).collect();
     let mut named: Vec<Rect> = Vec::new();
-    for limit in limits.iter().filter(|limit| (lane.low..=lane.high).contains(&limit.value)) {
-        let y = lane.y(limit.value);
+    for threshold in plot.thresholds.iter().filter(|threshold| (lane.low..=lane.high).contains(&threshold.value)) {
+        let y = lane.y(threshold.value);
         let ends = [pos2(lane.rect.left(), y), pos2(lane.rect.right(), y)];
-        painter.extend(Shape::dashed_line(&ends, Stroke::new(1.0, limit.color.gamma_multiply(0.75)), 4.0, 4.0));
-        let galley = painter.layout_no_wrap(limit.name.clone(), body(SMALL), SOFT);
-        // Close limits have their names side by side.
-        let mut place = Rect::from_min_size(pos2(lane.rect.left() + 6.0, y - galley.size().y), galley.size());
-        while let Some(taken) = named.iter().find(|taken| taken.intersects(place)) {
-            place = place.translate(vec2(taken.right() + 12.0 - place.left(), 0.0));
-        }
-        painter.rect_filled(place.expand2(vec2(4.0, -1.0)), 3.0, WELL.gamma_multiply(0.7));
-        painter.galley(place.min, galley, SOFT);
-        named.push(place);
+        painter.extend(Shape::dashed_line(&ends, Stroke::new(1.0, threshold.color.gamma_multiply(0.75)), 4.0, 4.0));
+
+        let galley = painter.layout_no_wrap(threshold.name.clone(), body(SMALL), SOFT);
+        let size = galley.size();
+        let start = lane.rect.left() + 6.0;
+        let clear = |top: f32, readings: &[Rect]| {
+            let height = Rangef::new(top, top + size.y);
+            let taken = readings.iter().chain(&named).filter(|taken| taken.y_range().intersects(height));
+            let mut taken: Vec<Rangef> = taken.map(|taken| taken.x_range().expand(6.0)).collect();
+            taken.sort_by(|a, b| a.min.total_cmp(&b.min));
+            let past = |left: f32, taken: &Rangef| if taken.min < left + size.x && taken.max > left { taken.max } else { left };
+            let left = taken.iter().fold(start, past);
+            (left + size.x <= lane.rect.right()).then_some(pos2(left, top))
+        };
+        let above = y - size.y;
+        let place = clear(above, &readings).or_else(|| clear(y, &readings)).or_else(|| clear(above, &[]));
+        let place = place.unwrap_or(pos2(start, above));
+        painter.galley(place, galley, SOFT);
+        named.push(Rect::from_min_size(place, size));
     }
 }
 
 /// Names each row's line at its newest point, so the graph needs no key.
-fn name_ends(painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot) {
+fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot) {
     let mut named: Vec<&str> = Vec::new();
     for (lane, usage) in [(&lanes[0], false), (&lanes[1], true)] {
         let Some(lane) = lane else { continue };
@@ -279,13 +298,15 @@ fn name_ends(painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot) {
         ends.sort_by(|a, b| a.0.total_cmp(&b.0));
         ends.truncate(((lane.rect.height() + LABEL_H) / LABEL_H) as usize);
         let places = spread(ends.iter().map(|(y, _)| *y).collect(), lane.rect.bottom());
+        let left = lane.rect.right() + NAME_LEFT;
+        let room = painter.clip_rect().right() - NAME_RIGHT - left;
         for ((y, line), place) in ends.iter().zip(places) {
             let faded = plot.pointed.is_some_and(|key| key != line.key);
             let shade = if faded { 0.3 } else { 1.0 };
             painter.circle_filled(pos2(lane.rect.right(), *y), 5.0, WELL);
             painter.circle_filled(pos2(lane.rect.right(), *y), 3.5, line.color.gamma_multiply(shade));
-            let clip = painter.with_clip_rect(Rect::everything_left_of(lane.rect.right() + RIGHT_AXIS - 2.0));
-            clip.text(pos2(lane.rect.right() + 10.0, place), Align2::LEFT_CENTER, &line.name, body(SMALL), SOFT.gamma_multiply(shade));
+            let name = fit_text(ui, &line.name, &body(SMALL), room);
+            painter.text(pos2(left, place), Align2::LEFT_CENTER, name, body(SMALL), SOFT.gamma_multiply(shade));
         }
     }
 }
@@ -332,14 +353,17 @@ fn hover(painter: &Painter, rect: Rect, area: Rect, lanes: &[Option<Lane>; 2], p
         return;
     }
 
-    let shown: Vec<Measure> = Measure::ALL.into_iter().filter(|m| rows.iter().any(|(_, values)| !values[*m as usize].is_empty())).collect();
+    let shown: Vec<Measure> =
+        Measure::ALL.into_iter().filter(|m| rows.iter().any(|(_, values)| !values[*m as usize].is_empty())).collect();
     let (row_h, column_w, margin) = (17.0, 40.0, 10.0);
     // As many rows as fit inside the graph, which can be shorter than TOOLTIP_ROWS needs.
     let room = ((rect.height() - 2.0 * margin - row_h) / row_h).floor().max(1.0) as usize;
     let total = rows.len();
     rows.truncate(TOOLTIP_ROWS.min(room));
-    let name_w = rows.iter().map(|(line, _)| painter.layout_no_wrap(line.name.clone(), body(SMALL), TEXT).size().x).fold(56.0, f32::max);
-    let size = vec2(2.0 * margin + 16.0 + name_w + column_w * shown.len() as f32, 2.0 * margin + row_h * (rows.len() + 1) as f32 - 4.0);
+    let name_w =
+        rows.iter().map(|(line, _)| painter.layout_no_wrap(line.name.clone(), body(SMALL), TEXT).size().x).fold(56.0, f32::max);
+    let size =
+        vec2(2.0 * margin + 16.0 + name_w + column_w * shown.len() as f32, 2.0 * margin + row_h * (rows.len() + 1) as f32 - 4.0);
     let left = if x + 14.0 + size.x < rect.right() { x + 14.0 } else { x - 14.0 - size.x };
     let highest = rect.top() + 2.0;
     let top = (pointer.y - size.y / 2.0).clamp(highest, (rect.bottom() - size.y - 2.0).max(highest));
@@ -373,14 +397,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_axis_covers_the_readings_with_a_few_round_steps() {
-        for (low, high) in [(36.0, 97.0), (44.0, 45.0), (61.0, 107.0), (97.0, 224.0), (20.0, 20.0)] {
-            let (bottom, top, step) = axis(low, high);
-            assert!(bottom <= low && top >= high, "{low}..{high} sits inside {bottom}..{top}");
-            assert!(top - bottom >= LEAST_RANGE);
-            let steps = (top - bottom) / step;
-            assert!((2.0..=6.0).contains(&steps) && steps.fract() == 0.0, "{low}..{high} takes {steps} steps");
+    fn the_axis_only_changes_for_readings_outside_it() {
+        for (least, most) in [(44.0, 45.0), (20.0, 100.0), (f32::INFINITY, f32::NEG_INFINITY)] {
+            assert_eq!(axis(false, least, most), (20.0, 100.0, 20.0));
         }
+        assert_eq!(axis(false, 36.0, 107.0), (20.0, 120.0, 20.0));
+        assert_eq!(axis(false, 18.0, 60.0), (0.0, 100.0, 20.0));
+        assert_eq!(axis(true, 90.0, 210.0), (60.0, 220.0, 40.0));
+        assert_eq!(axis(true, 90.0, 225.0), (60.0, 260.0, 40.0));
     }
 
     #[test]

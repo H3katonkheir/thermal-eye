@@ -183,8 +183,9 @@ struct Drawn {
     handle: HICON,
 }
 
-/// The hottest current reading among the components on show, in the chosen unit.
-/// Its colour follows the limits of the component it came from, as in the table.
+/// The temperature that matters most among the components on show, in the chosen unit:
+/// that of the sensor closest to its limit once one is past its warning, as in the
+/// table, and otherwise the highest.
 fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
     // A stale number looks exactly like a live one, so show none (the plain icon)
     // until the feed is connected and sending fresh values. While it is starting,
@@ -198,20 +199,28 @@ fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
         };
         return Reading { face: None, tip: format!("Thermal Eye\n{status}") };
     }
-    let mut hottest: Option<(f32, Color32)> = None;
+    let temp = |celsius: f32| ThermalEye::format_temp(settings.fahrenheit, celsius);
+    let mut first: Option<((f32, f32), Heat)> = None;
     let mut tip = String::from("Thermal Eye");
     let shown = monitor.components.iter().filter(|c| !config::contains(&settings.hidden, &c.key));
     for component in shown {
-        let Some(now) = monitor.latest(component.high) else { continue };
-        tip.push_str(&format!("\n{} {}", component.title, ThermalEye::format_temp(settings.fahrenheit, now)));
-        if hottest.is_none_or(|(high, _)| now > high) {
-            hottest = Some((now, Heat::of(now, component.warn, component.critical).color()));
+        let Some(highest) = monitor.latest(component.high) else { continue };
+        let (urgency, heat) = match monitor.trouble(component) {
+            Some(sensor) => {
+                let limit = ThermalEye::format_limit(settings.fahrenheit, sensor.limit);
+                tip.push_str(&format!("\n{} {}, {limit}", component.title, temp(sensor.celsius)));
+                ((sensor.closeness(), sensor.celsius), Heat::of_trouble(&sensor))
+            }
+            None => {
+                tip.push_str(&format!("\n{} {}", component.title, temp(highest)));
+                ((0.0, highest), Heat::Normal)
+            }
+        };
+        if first.is_none_or(|(most, _)| urgency > most) {
+            first = Some((urgency, heat));
         }
     }
-    let face = hottest.map(|(value, color)| {
-        let text = ThermalEye::format_temp(settings.fahrenheit, value);
-        (text.trim_end_matches('°').to_owned(), color)
-    });
+    let face = first.map(|((_, celsius), heat)| (temp(celsius).trim_end_matches('°').to_owned(), heat.color()));
     Reading { face, tip }
 }
 

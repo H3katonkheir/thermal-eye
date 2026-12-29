@@ -9,11 +9,11 @@ use eframe::egui::epaint::RectShape;
 use eframe::egui::style::ScrollStyle;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    Align, Align2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect,
-    Stroke, TextureHandle, TextureOptions, Theme, Visuals, pos2, vec2,
+    Align, Align2, Color32, ColorImage, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2,
+    Rect, Stroke, TextureHandle, TextureOptions, Theme, Visuals, pos2, vec2,
 };
 
-use crate::model::Kind;
+use crate::model::{Closest, Kind, Limit};
 
 // Surfaces, darkest first.
 /// Sunken areas: opened rows and the graph.
@@ -72,8 +72,8 @@ pub fn component_color(kind: Kind) -> Color32 {
     }
 }
 
-/// How a temperature sits against its component's limits.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How a temperature sits against its sensor's limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Heat {
     Normal,
     Warm,
@@ -81,14 +81,22 @@ pub enum Heat {
 }
 
 impl Heat {
-    pub fn of(value: f32, warn: f32, critical: f32) -> Self {
-        if value >= critical {
-            Self::Critical
-        } else if value >= warn {
-            Self::Warm
-        } else {
-            Self::Normal
+    pub fn of(closeness: f32) -> Self {
+        match closeness {
+            1.0.. => Self::Critical,
+            Limit::WARNING.. => Self::Warm,
+            _ => Self::Normal,
         }
+    }
+
+    /// Rounded like the number it colours, so that 84.6° is as amber as the 85° it shows as.
+    pub fn at(limit: Limit, celsius: f32) -> Self {
+        Self::of(limit.closeness(celsius.round()))
+    }
+
+    /// A sensor that is warned about may dip under its warning for a moment.
+    pub fn of_trouble(sensor: &Closest) -> Self {
+        Self::at(sensor.limit, sensor.celsius).max(Self::Warm)
     }
 
     /// Normal readings stay quiet, so amber and red always mean something needs attention.
@@ -231,45 +239,44 @@ pub fn heat_ramp(ctx: &Context) -> TextureHandle {
     ctx.load_texture("heat", ColorImage::new([STEPS, 1], pixels), TextureOptions::LINEAR)
 }
 
-/// Where the strips start, in degrees Celsius: about as cool as a part gets.
-const COLD: f32 = 20.0;
-/// How far along a strip the warning is. The same on every strip, whatever the
-/// temperature, so that rows can be compared by how close each is to its own.
-const WARNING_AT: f32 = 0.8;
-
-/// The hottest reading against its component's own limits, like a thermometer on
-/// its side. A gap marks the warning, the strip ends at the critical limit, and a
-/// tick holds the peak.
-pub fn strip(painter: &Painter, rect: Rect, ramp: &TextureHandle, hot: Option<f32>, peak: Option<f32>, (warn, critical): (f32, f32)) {
-    let x = |temp: f32| {
-        // Limits read from a sensor can be anything, even the same.
-        let share = |low: f32, high: f32| ((temp - low) / (high - low).max(1.0)).clamp(0.0, 1.0);
-        rect.left() + rect.width() * (share(COLD, warn) * WARNING_AT + share(warn, critical) * (1.0 - WARNING_AT))
-    };
+/// How close a component comes to its limit, like a thermometer on its side. A gap
+/// marks the warning, the strip ends at the limit, and a tick holds the peak.
+pub fn strip(painter: &Painter, rect: Rect, ramp: &TextureHandle, closeness: Option<f32>, peak: Option<f32>) {
+    let x = |closeness: f32| rect.left() + rect.width() * closeness.clamp(0.0, 1.0);
     let round = (rect.height() / 2.0).ceil() as u8;
-    let (left, right) = (CornerRadius { nw: round, sw: round, ..Default::default() }, CornerRadius { ne: round, se: round, ..Default::default() });
-    let warning = x(warn);
+    let (left, right) = (
+        CornerRadius { nw: round, sw: round, ..Default::default() },
+        CornerRadius { ne: round, se: round, ..Default::default() },
+    );
+    let warning = x(Limit::WARNING);
     let (safe, danger) = (rect.with_max_x(warning - 1.0), rect.with_min_x(warning + 1.0));
     painter.rect_filled(safe, left, TRACK);
-    painter.rect_filled(danger, right, AMBER.gamma_multiply(0.3));
+    painter.rect_filled(danger, right, TRACK);
 
-    let Some(hot) = hot else { return };
-    let end = x(hot).max(rect.left() + rect.height());
-    match Heat::of(hot, warn, critical) {
+    let Some(closeness) = closeness else { return };
+    let end = x(closeness).max(rect.left() + rect.height());
+    match Heat::of(closeness) {
         Heat::Normal => {
             // The colours run from the cold end to the warning.
             let fill = safe.with_max_x(end.min(safe.right()));
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(fill.width() / safe.width(), 1.0));
-            painter.add(RectShape::filled(fill, CornerRadius::from(rect.height() / 2.0), Color32::WHITE).with_texture(ramp.id(), uv));
+            painter.add(
+                RectShape::filled(fill, CornerRadius::from(rect.height() / 2.0), Color32::WHITE).with_texture(ramp.id(), uv),
+            );
         }
         heat => {
             painter.rect_filled(safe, left, heat.color());
-            painter.rect_filled(danger.with_max_x(end.max(danger.left() + 1.0)), if end < rect.right() { CornerRadius::ZERO } else { right }, heat.color());
+            painter.rect_filled(
+                danger.with_max_x(end.max(danger.left() + 1.0)),
+                if end < rect.right() { CornerRadius::ZERO } else { right },
+                heat.color(),
+            );
         }
     }
-    if let Some(peak) = peak.filter(|peak| peak.round() > hot.round()) {
+    // Clear of the end of the strip, or it would look like part of it.
+    if let Some(peak) = peak.filter(|&peak| x(peak) > end + 1.0) {
         let tick = Rect::from_center_size(pos2(x(peak).min(rect.right() - 1.0), rect.center().y), vec2(2.0, rect.height() + 5.0));
-        painter.rect_filled(tick, 1.0, Heat::of(peak, warn, critical).color());
+        painter.rect_filled(tick, 1.0, Heat::of(peak).color());
     }
 }
 

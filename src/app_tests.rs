@@ -26,10 +26,23 @@ fn keys(keys: &[&str]) -> Vec<String> {
     keys.iter().map(|key| key.to_string()).collect()
 }
 
-/// One sample in which every sensor reads the same.
+/// One sample in which every sensor reads the same, but for the limits that some report.
 fn sample(value: f32) -> Vec<u8> {
-    let count = SCHEMA.split(|&b| b == b'"').filter(|part| *part == b"kind").count();
-    serde_json::json!({ "t": "values", "v": vec![value; count] }).to_string().into_bytes()
+    sample_with(value, &[])
+}
+
+/// The same, with sensors by their ID that read something else.
+fn sample_with(value: f32, others: &[(&str, f32)]) -> Vec<u8> {
+    let schema: serde_json::Value = serde_json::from_slice(SCHEMA).unwrap();
+    let read = |sensor: &serde_json::Value| match sensor["name"].as_str().unwrap() {
+        "Thermal Sensor High Limit" => 55.0,
+        "Thermal Sensor Critical High Limit" => 85.0,
+        "Warning Temperature" => 84.0,
+        "Critical Temperature" => 89.0,
+        _ => others.iter().find(|(id, _)| sensor["id"] == *id).map_or(value, |(_, other)| *other),
+    };
+    let values: Vec<f32> = schema["sensors"].as_array().unwrap().iter().map(read).collect();
+    serde_json::json!({ "t": "values", "v": values }).to_string().into_bytes()
 }
 
 /// Text, and the part of it left visible by its clip rect, as when a scroll area hides rows.
@@ -44,6 +57,11 @@ fn collect_text(shape: &Shape, clip: Rect, into: &mut Vec<(String, Rect)>) {
         Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_text(shape, clip, into)),
         _ => {}
     }
+}
+
+/// The same sample for long enough to be warned about.
+fn lasting(monitor: &mut Monitor, sample: &[u8]) {
+    (0..10).for_each(|_| monitor.ingest(sample));
 }
 
 struct Harness {
@@ -264,11 +282,9 @@ fn pin_minimise_and_close_reach_the_window() {
     assert!(widget.app.config.always_on_top && widget.shows(&icon::PINNED.to_string()));
     widget.click_icon(icon::MINIMIZE);
     widget.click_icon(icon::CLOSE);
-    for wanted in [
-        ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
-        ViewportCommand::Minimized(true),
-        ViewportCommand::Close,
-    ] {
+    for wanted in
+        [ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop), ViewportCommand::Minimized(true), ViewportCommand::Close]
+    {
         assert!(widget.commands.contains(&wanted), "{wanted:?} was not sent");
     }
 }
@@ -345,7 +361,10 @@ fn the_title_clears_the_buttons_at_every_width() {
             let widget = Harness::new(Config { compact, columns: shown(hot, max, cool, min), ..Config::default() });
             let button = widget.find(&if compact { icon::FULL } else { icon::GRAPH }.to_string());
             let title = widget.find(window::TITLE).right();
-            assert!(title + 6.0 <= button.center().x - 14.0, "columns {hot} {max} {cool} {min}: the title runs under the buttons");
+            assert!(
+                title + 6.0 <= button.center().x - 14.0,
+                "columns {hot} {max} {cool} {min}: the title runs under the buttons"
+            );
         }
     }
 }
@@ -373,8 +392,7 @@ fn tab_goes_through_every_control_and_each_has_a_name() {
         "CPU on the graph",
         "GPU, average 45°, hottest 45°, usage 45%",
         "GPU on the graph",
-        // The fixture gives every sensor the same value, limits included.
-        "RAM, average 45°, hottest 45°, usage 45%. Too hot, limit 45°",
+        "RAM, average 45°, hottest 45°, usage 45%",
         "RAM on the graph",
         "Storage, average 45°, hottest 45°, usage 45%",
         "Storage on the graph",
@@ -525,6 +543,7 @@ fn a_single_sensor_leaves_hot_and_cool_to_its_component() {
 #[test]
 fn stopped_fans_are_hidden_but_a_gpu_in_zero_rpm_mode_is_not() {
     let mut monitor = Monitor::new(Topology::default());
+    monitor.link = Link::Connected { elevated: true };
     let id = monitor.history.id("fan");
     monitor.history.set(id, 0.0);
     monitor.history.commit();
@@ -556,14 +575,14 @@ fn hovering_a_strip_shows_the_peak_and_the_limits() {
         monitor.ingest(&sample(50.0));
     });
     widget.hover(widget.strip("CPU"));
-    assert!(widget.shows("Hottest sensor: 50° now, up to 60° in the last 5m\nWarning from 85°, limit 95°"));
+    assert!(widget.shows("Closest to its limit: Tctl at 50°\nIn the last 5m: Tctl at 60°\nWarning from 85°, limit 95°"));
 }
 
 #[test]
 fn the_limits_follow_the_temperature_unit() {
     let mut widget = Harness::new(Config { fahrenheit: true, window_seconds: LIVE, ..Config::default() });
     widget.hover(widget.strip("CPU"));
-    assert!(widget.shows("Hottest sensor: 113° now\nWarning from 185°, limit 203°"));
+    assert!(widget.shows("Closest to its limit: Tctl at 113°\nWarning from 185°, limit 203°"));
 }
 
 #[test]
@@ -586,38 +605,62 @@ fn clicking_a_strip_still_opens_the_row() {
 }
 
 #[test]
-fn a_hot_component_says_so_in_place_of_its_model() {
+fn the_sensor_in_trouble_is_named_in_place_of_the_model() {
     let mut widget = Harness::new(Config::default());
     assert!(widget.shows("Ryzen 9 9950X3D"));
-    widget.after(|monitor| monitor.ingest(&sample(88.0)));
-    assert!(widget.shows("Running hot, limit 95°") && !widget.shows("Ryzen 9 9950X3D"));
-    widget.after(|monitor| monitor.ingest(&sample(96.0)));
-    assert!(widget.shows("Too hot, limit 95°"));
+    widget.after(|monitor| lasting(monitor, &sample(88.0)));
+    assert!(widget.shows("Tctl at 88°, limit 95°") && !widget.shows("Ryzen 9 9950X3D"));
+    assert!(widget.shows("Core at 88°, limit about 90°"), "not a figure that the graphics card gives");
 }
 
 #[test]
-fn the_warning_stays_a_moment_so_that_it_does_not_flicker() {
+fn only_the_name_gives_way_when_a_warning_is_too_long() {
     let mut widget = Harness::new(Config::default());
-    let cool_for = |widget: &mut Harness, seconds: u32| {
-        widget.after(|monitor| (0..seconds).for_each(|_| monitor.ingest(&sample(50.0))));
-    };
-    widget.after(|monitor| monitor.ingest(&sample(88.0)));
-    cool_for(&mut widget, WARNING_HOLD - 1);
-    assert!(widget.shows("Running hot, limit 95°"));
-    cool_for(&mut widget, 1);
-    assert!(widget.shows("Ryzen 9 9950X3D"));
+    let hot = sample_with(45.0, &[("/hdd/1/temperature/0", 62.0)]);
+    widget.after(|monitor| lasting(monitor, &hot));
+    let (shown, area) =
+        widget.drawn.iter().find(|(text, _)| text.ends_with("… at 62°, limit about 60°")).expect("no warning").clone();
+    assert!(shown.starts_with("WDC WD"));
+    widget.hover(area.center());
+    assert!(widget.shows("WDC WD40EZRX-00SPEB0 at 62°, limit about 60°"));
+}
+
+#[test]
+fn figures_take_the_colour_of_the_sensor_they_came_from() {
+    let widget = Harness::new(Config::default());
+    let mut monitor = widget.monitor.lock().unwrap();
+    // Fine for the SSD, but too much for the hard disk.
+    monitor.ingest(&sample_with(40.0, &[("/nvme/3/temperature/0", 70.0), ("/hdd/1/temperature/0", 62.0)]));
+    let storage = monitor.components.iter().find(|component| component.key == "storage").unwrap();
+    let figure = |reading| widget.app.figure(&monitor, reading, storage);
+    assert_eq!(figure(Reading::Hot), (Some(70.0), Heat::Normal));
+    assert_eq!(figure(Reading::Avg).1, Heat::Normal, "one of four drives");
+    let closest = monitor.closest(storage, |id| monitor.latest(id)).unwrap();
+    assert_eq!((closest.celsius, Heat::of(closest.closeness())), (62.0, Heat::Critical));
 }
 
 #[test]
 fn the_compact_view_marks_a_hot_component_with_an_icon() {
-    let mut widget = Harness::new(Config { compact: true, hidden: keys(&["ram"]), ..Config::default() });
+    let mut widget = Harness::new(Config { compact: true, ..Config::default() });
     let warning = icon::WARNING.to_string();
     assert!(!widget.shows(&warning));
-    widget.after(|monitor| monitor.ingest(&sample(88.0)));
+    widget.after(|monitor| lasting(monitor, &sample_with(45.0, &[("/amdcpu/0/temperature/2", 88.0)])));
     let mark = widget.find(&warning);
     assert!((mark.center().y - widget.find("CPU").center().y).abs() < 3.0, "the icon is beside the name");
     widget.hover(mark.center());
-    assert!(widget.shows("Running hot, limit 95°"));
+    assert!(widget.shows("Tctl at 88°, limit 95°"));
+}
+
+#[test]
+fn readings_go_blank_once_nothing_comes_in_but_the_history_stays() {
+    let mut widget = Harness::new(Config { expanded: keys(&["cpu"]), graph_open: true, ..Config::default() });
+    let (height, shown) = (widget.height(), widget.all("45°").len());
+    widget.after(|monitor| monitor.link = Link::Lost("The sensor helper stopped".into()));
+    assert_eq!(widget.height(), height + NOTICE_H, "nothing else moves");
+    assert!(!widget.shows("45%") && !widget.shows_part("45 MHz"));
+    // Max, for the five components and the three sensors of the CPU.
+    assert_eq!(widget.all("45°").len(), 8, "of {shown} while connected");
+    assert_eq!(widget.lines().len(), 4, "the graph keeps its lines");
 }
 
 // Clearing the history.
@@ -759,11 +802,24 @@ fn max_and_min_show_in_every_span_but_live() {
 }
 
 #[test]
-fn the_compact_view_says_which_span_max_and_min_cover() {
-    let shows = |config: Config| Harness::new(Config { compact: true, ..config }).shows_part("Last");
-    assert!(shows(Config::default()));
-    assert!(!shows(Config { window_seconds: LIVE, ..Config::default() }));
-    assert!(!shows(Config { columns: shown(true, false, true, false), ..Config::default() }));
+fn a_heading_says_what_time_its_column_covers() {
+    for compact in [false, true] {
+        // Under the headings, so not the button that selects the span.
+        let times = |window_seconds: u32| {
+            let config = Config { compact, window_seconds, columns: shown(true, true, true, true), ..Config::default() };
+            let widget = Harness::new(config);
+            let under = |title: &str| {
+                let title = widget.find(title);
+                let below =
+                    |rect: &Rect| (rect.right() - title.right()).abs() < 3.0 && (6.0..18.0).contains(&(rect.top() - title.top()));
+                widget.drawn.iter().find(|(_, rect)| below(rect)).map(|(text, _)| text.clone())
+            };
+            titles(&widget).into_iter().chain(["Usage"]).map(|title| under(title).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(times(300), ["now", "now", "5m", "now", "5m", "now"]);
+        assert_eq!(times(86400), ["now", "now", "24h", "now", "24h", "now"]);
+        assert_eq!(times(LIVE), ["now"; 4]);
+    }
 }
 
 #[test]
@@ -996,11 +1052,8 @@ fn the_window_fits_the_settings() {
 
 #[test]
 fn settings_can_be_left_in_several_ways() {
-    let ways: [fn(&mut Harness); 3] = [
-        |widget| widget.click_icon(icon::SETTINGS),
-        |widget| widget.key(Key::Escape),
-        |widget| widget.click_icon(icon::GRAPH),
-    ];
+    let ways: [fn(&mut Harness); 3] =
+        [|widget| widget.click_icon(icon::SETTINGS), |widget| widget.key(Key::Escape), |widget| widget.click_icon(icon::GRAPH)];
     for leave in ways {
         let mut widget = Harness::new(Config::default());
         widget.open_settings();
@@ -1330,7 +1383,7 @@ fn every_layout_fits_its_text() {
         ("no driver", |m| m.driver_missing = true),
         ("update", |m| m.update = UpdateState::Ready("10.10.10".into())),
         // Everything at its widest: three digits, warnings and limits.
-        ("very hot", |m| m.ingest(&sample(120.0))),
+        ("very hot", |m| lasting(m, &sample(120.0))),
     ];
     let screens = [("compact", true, false), ("settings", false, true), ("graph", false, false)];
     for (hot, max, cool, min) in COLUMN_SETS {
@@ -1351,7 +1404,8 @@ fn every_layout_fits_its_text() {
                         widget.app.settings_open = settings;
                         widget.after(set_up);
                         widget.frame(Vec::new());
-                        let case = format!("{screen}, columns {hot} {max} {cool} {min}, {window_seconds}s, {situation}, seen {seen:?}");
+                        let case =
+                            format!("{screen}, columns {hot} {max} {cool} {min}, {window_seconds}s, {situation}, seen {seen:?}");
                         assert_tidy(&widget, &case);
                     }
                 }

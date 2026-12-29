@@ -89,6 +89,19 @@ impl Series {
         self.fine.back().copied().filter(|v| !v.is_nan())
     }
 
+    /// The highest that the average of `count` samples came to over the last `count`
+    /// samples. It takes that long to follow a jump, and as long to forget it.
+    pub fn sustained(&self, count: usize) -> Option<f32> {
+        let recent: Vec<f32> = self.fine.iter().rev().take(2 * count - 1).copied().collect();
+        let averages = recent.windows(count).map(|window| window.iter().sum::<f32>() / count as f32);
+        averages.filter(|average| !average.is_nan()).max_by(f32::total_cmp)
+    }
+
+    /// Seconds spent at `value` or above in the last hour.
+    pub fn seconds_from(&self, value: f32) -> usize {
+        self.fine.iter().filter(|sample| **sample >= value).count()
+    }
+
     /// True once the sensor has produced at least one real reading.
     pub fn has_data(&self) -> bool {
         self.fine.iter().any(|v| !v.is_nan()) || self.coarse.iter().any(|b| !b.avg.is_nan())

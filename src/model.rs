@@ -1,6 +1,6 @@
 //! Turns the helper's flat sensor list into the components shown in the widget.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 
@@ -11,6 +11,15 @@ use crate::topology::Topology;
 /// Temperatures outside this range are disconnected inputs or failed reads
 /// (without driver access the CPU reports a literal 0).
 const PLAUSIBLE_TEMP: std::ops::RangeInclusive<f32> = 1.0..=150.0;
+/// What the library adds to a core's name for how far it is below its limit.
+const DISTANCE: &str = " Distance to TjMax";
+/// Where RAM starts to need attention. Modules leave their own warning at the 55° that
+/// the sensors come with, which a game can reach with nothing wrong.
+const RAM_WARNING: f32 = 65.0;
+/// Seconds over which a sensor has to average past its warning to be warned about.
+const SETTLE_SAMPLES: usize = 10;
+/// How far a sensor has to drop below its warning for that to be over at once, in °C.
+const COOLED_BY: f32 = 3.0;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -55,6 +64,65 @@ pub struct RawHardware {
     pub sensors: Vec<RawSensor>,
 }
 
+/// How warm a sensor may get, in degrees Celsius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limit {
+    /// Where it starts to need attention.
+    pub warn: f32,
+    pub max: f32,
+    /// What is usual for this kind of sensor, as the part gives no figure of its own.
+    pub typical: bool,
+}
+
+impl Limit {
+    /// Closeness of the warning. The same for every sensor, so that unlike parts compare.
+    pub const WARNING: f32 = 0.8;
+    /// Where closeness starts: about as cool as a part gets.
+    const COLD: f32 = 20.0;
+
+    fn new(warn: f32, max: f32) -> Self {
+        // Reported figures can be anything, even the same.
+        let max = max.max(Self::COLD + 2.0);
+        Self { warn: warn.clamp(Self::COLD + 1.0, max - 1.0), max, typical: false }
+    }
+
+    fn typical(warn: f32, max: f32) -> Self {
+        Self { typical: true, ..Self::new(warn, max) }
+    }
+
+    /// How close a reading comes: 0 when cold, `WARNING` at the warning, 1 at the limit.
+    pub fn closeness(&self, celsius: f32) -> f32 {
+        if celsius < self.warn {
+            (celsius - Self::COLD) / (self.warn - Self::COLD) * Self::WARNING
+        } else {
+            Self::WARNING + (celsius - self.warn) / (self.max - self.warn) * (1.0 - Self::WARNING)
+        }
+    }
+}
+
+/// A sensor behind a component's figures.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub name: String,
+    pub temp: SeriesId,
+    /// Counts towards the average as well as the hottest and coolest.
+    averaged: bool,
+}
+
+/// The sensor of a component that comes closest to its own limit.
+#[derive(Clone, Copy, Debug)]
+pub struct Closest<'a> {
+    pub probe: &'a Probe,
+    pub celsius: f32,
+    pub limit: Limit,
+}
+
+impl Closest<'_> {
+    pub fn closeness(&self) -> f32 {
+        self.limit.closeness(self.celsius)
+    }
+}
+
 /// A sensor line under a component: a temperature, a usage figure, or both.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -71,6 +139,8 @@ pub struct Row {
 pub struct Core {
     pub key: String,
     pub label: String,
+    /// Intel has a sensor in each core, AMD one for each die.
+    pub temp: Option<SeriesId>,
     pub usage: SeriesId,
     pub clock: Option<SeriesId>,
     pub power: Option<SeriesId>,
@@ -122,8 +192,8 @@ pub struct Component {
     /// Mean of the component's sensors at each sample.
     pub avg: SeriesId,
     pub usage: Option<SeriesId>,
-    pub warn: f32,
-    pub critical: f32,
+    /// The sensors behind those temperatures.
+    pub probes: Vec<Probe>,
     pub rows: Vec<Row>,
     pub dies: Vec<Die>,
     pub extras: Vec<Extra>,
@@ -133,6 +203,26 @@ impl Component {
     pub fn has_details(&self) -> bool {
         !self.rows.is_empty() || !self.dies.is_empty() || !self.extras.is_empty()
     }
+
+    /// Everything in it that can go on the graph by itself.
+    pub fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+        fn of_row(row: &Row) -> Part<'_> {
+            Part { key: &row.key, label: &row.label, temp: row.temp, usage: row.usage }
+        }
+        fn of_core(core: &Core) -> Part<'_> {
+            Part { key: &core.key, label: &core.label, temp: core.temp, usage: Some(core.usage) }
+        }
+        let dies = self.dies.iter().flat_map(|die| std::iter::once(of_row(&die.row)).chain(die.cores.iter().map(of_core)));
+        self.rows.iter().map(of_row).chain(dies)
+    }
+}
+
+/// A sensor, die or core of a component.
+pub struct Part<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub temp: Option<SeriesId>,
+    pub usage: Option<SeriesId>,
 }
 
 /// Progress of the updater. Versions are the release being offered.
@@ -191,12 +281,9 @@ struct Binding {
     is_temperature: bool,
 }
 
-/// Sensors that report the limits a component should be judged against.
-struct Limits {
-    component: usize,
-    warn: SeriesId,
-    critical: SeriesId,
-}
+/// Works out a limit that the hardware reports through sensors of its own, given
+/// their latest readings.
+type ReadLimit = Box<dyn Fn(&dyn Fn(SeriesId) -> Option<f32>) -> Option<Limit> + Send>;
 
 pub struct Monitor {
     pub link: Link,
@@ -213,7 +300,10 @@ pub struct Monitor {
     topology: Topology,
     bindings: Vec<Binding>,
     derived: Vec<Derived>,
-    limits: Vec<Limits>,
+    /// What each temperature sensor is judged by. One without is only listed.
+    limits: HashMap<SeriesId, Limit>,
+    /// Limits that come from readings, and the sensors they are for.
+    reported: Vec<(Vec<SeriesId>, ReadLimit)>,
 }
 
 impl Monitor {
@@ -230,7 +320,8 @@ impl Monitor {
             topology,
             bindings: Vec::new(),
             derived: Vec::new(),
-            limits: Vec::new(),
+            limits: HashMap::new(),
+            reported: Vec::new(),
         }
     }
 
@@ -260,17 +351,16 @@ impl Monitor {
             sensors,
             derived: Vec::new(),
             components: Vec::new(),
-            limits: Vec::new(),
+            limits: HashMap::new(),
+            reported: Vec::new(),
         };
         builder.cpu();
         builder.gpus();
         builder.memory();
         builder.storage();
         builder.system();
-        let (components, derived, limits) = (builder.components, builder.derived, builder.limits);
-        self.components = components;
-        self.derived = derived;
-        self.limits = limits;
+        let Builder { derived, components, limits, reported, .. } = builder;
+        (self.components, self.derived, self.limits, self.reported) = (components, derived, limits, reported);
         self.hardware = hardware
             .iter()
             .map(|item| RawHardware {
@@ -306,24 +396,60 @@ impl Monitor {
         for rule in &self.derived {
             self.history.set(rule.out, rule.compute(&self.history));
         }
-        for limit in &self.limits {
-            let component = &mut self.components[limit.component];
-            let warn = self.history.pending(limit.warn);
-            let critical = self.history.pending(limit.critical);
-            if !warn.is_nan() && !critical.is_nan() {
-                component.warn = warn;
-                component.critical = critical;
+        let read = |id: SeriesId| Some(self.history.pending(id)).filter(|value| !value.is_nan());
+        for (sensors, limit) in &self.reported {
+            if let Some(limit) = limit(&read) {
+                self.limits.extend(sensors.iter().map(|&sensor| (sensor, limit)));
             }
         }
         self.history.commit();
     }
 
+    pub fn is_connected(&self) -> bool {
+        matches!(self.link, Link::Connected { .. })
+    }
+
+    /// Without `now` while nothing comes in: an old reading looks just like a live one.
     pub fn stats(&self, series: SeriesId, seconds: u32) -> Stats {
-        self.history.series(series).stats(seconds)
+        let stats = self.history.series(series).stats(seconds);
+        Stats { now: stats.now.filter(|_| self.is_connected()), ..stats }
     }
 
     pub fn latest(&self, series: SeriesId) -> Option<f32> {
-        self.history.series(series).latest()
+        self.history.series(series).latest().filter(|_| self.is_connected())
+    }
+
+    pub fn limit(&self, sensor: SeriesId) -> Option<Limit> {
+        self.limits.get(&sensor).copied()
+    }
+
+    /// The sensor that comes closest to its own limit, going by the readings that
+    /// `read` gives. The hottest is not always the one: a hard disk at 60° is in more
+    /// trouble than an SSD at 70°.
+    pub fn closest<'m>(&self, component: &'m Component, read: impl Fn(SeriesId) -> Option<f32>) -> Option<Closest<'m>> {
+        let probes = component.probes.iter();
+        let read = |probe| Some(Closest { probe, celsius: read(probe.temp)?, limit: self.limit(probe.temp)? });
+        probes.filter_map(read).max_by(|a, b| a.closeness().total_cmp(&b.closeness()))
+    }
+
+    /// The sensor to warn about, if any. It has to stay past its warning, because a
+    /// healthy processor jumps by ten degrees whenever it boosts.
+    pub fn trouble<'m>(&self, component: &'m Component) -> Option<Closest<'m>> {
+        let settled = |id: SeriesId| {
+            let warn = self.limit(id)?.warn;
+            let still = self.latest(id)? >= warn - COOLED_BY;
+            self.history.series(id).sustained(SETTLE_SAMPLES).filter(|&settled| still && settled >= warn)
+        };
+        let closest = self.closest(component, settled)?;
+        Some(Closest { celsius: self.latest(closest.probe.temp)?, ..closest })
+    }
+
+    /// How close the sensors behind the average come to their limits, on average.
+    pub fn average_closeness(&self, component: &Component) -> Option<f32> {
+        let averaged = component.probes.iter().filter(|probe| probe.averaged);
+        let closeness = averaged.filter_map(|probe| Some(self.limit(probe.temp)?.closeness(self.latest(probe.temp)?)));
+        let (sum, count) = closeness.fold((0.0, 0), |(sum, count), value| (sum + value, count + 1));
+        (count > 0).then_some(sum / count as f32)
     }
 }
 
@@ -334,7 +460,8 @@ struct Builder<'a> {
     sensors: &'a [SensorDef],
     derived: Vec<Derived>,
     components: Vec<Component>,
-    limits: Vec<Limits>,
+    limits: HashMap<SeriesId, Limit>,
+    reported: Vec<(Vec<SeriesId>, ReadLimit)>,
 }
 
 impl<'a> Builder<'a> {
@@ -351,6 +478,22 @@ impl<'a> Builder<'a> {
         let out = self.history.id(key);
         self.derived.push(Derived { out, rule });
         out
+    }
+
+    /// The hottest, coolest and average of some sensors.
+    fn figures(&mut self, key: &str, probes: &[Probe]) -> [SeriesId; 3] {
+        let of = |averaged: bool| probes.iter().filter(|probe| probe.averaged || !averaged).map(|probe| probe.temp).collect();
+        let rules = [("high", Rule::Max(of(false))), ("low", Rule::Min(of(false))), ("avg", Rule::Mean(of(true)))];
+        rules.map(|(figure, rule)| self.derive(&format!("{key}/{figure}"), rule))
+    }
+
+    /// A limit for sensors, which holds until `report` has a better one.
+    fn judge(&mut self, probes: &[Probe], limit: Limit) {
+        self.limits.extend(probes.iter().map(|probe| (probe.temp, limit)));
+    }
+
+    fn report(&mut self, probes: &[Probe], limit: impl Fn(&dyn Fn(SeriesId) -> Option<f32>) -> Option<Limit> + Send + 'static) {
+        self.reported.push((probes.iter().map(|probe| probe.temp).collect(), Box::new(limit)));
     }
 
     fn temp_row(&mut self, sensor: &SensorDef, label: String) -> Row {
@@ -376,10 +519,16 @@ impl<'a> Builder<'a> {
 
         let mut rows = Vec::new();
         let mut die_temps: BTreeMap<usize, Row> = BTreeMap::new();
+        let mut distances = Vec::new();
         for sensor in self.of(hw).into_iter().filter(|s| s.kind == "Temperature") {
+            if is_summary(&sensor.name) {
+                continue;
+            }
             // Intel reports each core's margin below TjMax as a Temperature sensor;
             // it is a distance, not a reading, so it must not count towards the figures.
-            if is_summary(&sensor.name) || sensor.name.ends_with("Distance to TjMax") {
+            if let Some(core) = sensor.name.strip_suffix(DISTANCE) {
+                let core = self.find(hw, "Temperature", core);
+                distances.extend(core.map(|core| (core, self.history.id(&sensor.id))));
                 continue;
             }
             if let Some(die) = ccd_number(&sensor.name) {
@@ -391,15 +540,22 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let dies = self.cpu_dies(hw, &die_temps);
-        let die_series: Vec<_> = die_temps.values().filter_map(|row| row.temp).collect();
-        let other_series: Vec<_> = rows.iter().filter_map(|row| row.temp).collect();
-        let hot = [die_series.as_slice(), &other_series].concat();
-        let mean = if die_series.is_empty() { other_series } else { die_series };
+        let mut probes = probes(die_temps.values());
+        let has_dies = !probes.is_empty();
+        probes.extend(rows.iter().filter_map(|row| Some(Probe { averaged: !has_dies, ..probe(row)? })));
+        let [high, low, avg] = self.figures("cpu", &probes);
+        self.judge(&probes, cpu_limit(&hw.name));
+        if !distances.is_empty() {
+            // The two add up to the limit, whichever core they are from.
+            self.report(&probes, move |read| {
+                distances.iter().find_map(|&(core, distance)| Some(ten_below(read(core)? + read(distance)?)))
+            });
+        }
 
-        let high = self.derive("cpu/high", Rule::Max(hot.clone()));
-        let low = self.derive("cpu/low", Rule::Min(hot));
-        let avg = self.derive("cpu/avg", Rule::Mean(mean));
+        let dies = self.cpu_dies(hw, &die_temps);
+        // The cores show their own.
+        let in_cores: Vec<SeriesId> = dies.iter().flat_map(|die| &die.cores).filter_map(|core| core.temp).collect();
+        rows.retain(|row| !row.temp.is_some_and(|temp| in_cores.contains(&temp)));
         let usage = self.find(hw, "Load", "CPU Total");
         let extras = [
             // "Package" is AMD; Intel names the same figure "CPU Package".
@@ -416,8 +572,7 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage,
-            warn: 85.0,
-            critical: 95.0,
+            probes,
             rows,
             dies,
             extras: extras.into_iter().flatten().collect(),
@@ -476,11 +631,13 @@ impl<'a> Builder<'a> {
         let clock = self
             .find(hw, "Clock", &effective)
             .or_else(|| self.find(hw, "Clock", &name))
-            .or_else(|| self.nth_core_clock(hw, core));
+            .or_else(|| Some(self.nth_core(hw, "Clock", core)?.0));
         let power = self.find(hw, "Power", &format!("{name} (SMU)")).or_else(|| self.find(hw, "Power", &name));
+        let temp = self.nth_core(hw, "Temperature", core);
         Core {
             key: format!("core:{n}"),
-            label: format!("Core {n}"),
+            label: temp.as_ref().map_or(format!("Core {n}"), |(_, label)| label.clone()),
+            temp: temp.map(|(id, _)| id),
             usage: self.derive(&format!("core/{n}/usage"), Rule::Mean(threads)),
             clock,
             power,
@@ -489,13 +646,11 @@ impl<'a> Builder<'a> {
 
     /// AMD names a core's clock `Core #n`; Intel names it `CPU Core #n`, `P-Core #n`
     /// or `E-Core #n`, one per core in core order, so fall back to the nth of those.
-    fn nth_core_clock(&mut self, hw: &HardwareDef, core: usize) -> Option<SeriesId> {
-        let sensor = self
-            .of(hw)
-            .into_iter()
-            .filter(|s| s.kind == "Clock" && s.name.contains("Core #"))
-            .nth(core)?;
-        Some(self.history.id(&sensor.id))
+    /// The same goes for Intel's temperatures. Comes with what to call the core.
+    fn nth_core(&mut self, hw: &HardwareDef, kind: &str, core: usize) -> Option<(SeriesId, String)> {
+        let is_core = |s: &&SensorDef| s.kind == kind && s.name.contains("Core #") && !s.name.ends_with(DISTANCE);
+        let sensor = self.of(hw).into_iter().filter(is_core).nth(core)?;
+        Some((self.history.id(&sensor.id), core_name(&sensor.name)))
     }
 
     /// Per-thread load sensors, grouped by physical core. The library names them
@@ -534,11 +689,14 @@ impl<'a> Builder<'a> {
                 let label = sensor.name.strip_prefix("GPU ").unwrap_or(&sensor.name).to_owned();
                 rows.push(self.temp_row(sensor, label));
             }
-            let temps: Vec<_> = rows.iter().filter_map(|row| row.temp).collect();
             let key = format!("gpu{index}");
-            let high = self.derive(&format!("{key}/high"), Rule::Max(temps.clone()));
-            let low = self.derive(&format!("{key}/low"), Rule::Min(temps.clone()));
-            let avg = self.derive(&format!("{key}/avg"), Rule::Mean(temps));
+            let probes = probes(&rows);
+            let [high, low, avg] = self.figures(&key, &probes);
+            for probe in &probes {
+                // The hot spot and the memory are made to run hotter than the rest of the chip.
+                let limit = if probe.name == "Core" { Limit::typical(85.0, 90.0) } else { Limit::typical(95.0, 105.0) };
+                self.judge(std::slice::from_ref(probe), limit);
+            }
             let usage = self.find(hw, "Load", "GPU Core").or_else(|| self.find(hw, "Load", "D3D 3D"));
 
             let mut extras = Vec::new();
@@ -567,8 +725,7 @@ impl<'a> Builder<'a> {
                 low,
                 avg,
                 usage,
-                warn: 90.0,
-                critical: 105.0,
+                probes,
                 rows,
                 dies: Vec::new(),
                 extras,
@@ -580,23 +737,23 @@ impl<'a> Builder<'a> {
         let Some(total_hw) = self.hardware.iter().find(|h| h.id == "/ram") else { return };
 
         let mut rows = Vec::new();
-        let mut limits = None;
         let dimms: Vec<_> = self.hardware.iter().filter(|h| h.id.starts_with("/memory/dimm")).collect();
         for hw in &dimms {
+            let first = rows.len();
             for sensor in self.of(hw).into_iter().filter(|s| s.kind == "Temperature" && s.name.starts_with("DIMM")) {
                 rows.push(self.temp_row(sensor, sensor.name.replace('#', "")));
             }
-            if limits.is_none() {
-                let warn = self.find(hw, "Temperature", "Thermal Sensor High Limit");
-                let critical = self.find(hw, "Temperature", "Thermal Sensor Critical High Limit");
-                limits = warn.zip(critical);
+            let own = probes(&rows[first..]);
+            self.judge(&own, Limit::typical(RAM_WARNING, 85.0));
+            let warn = self.find(hw, "Temperature", "Thermal Sensor High Limit");
+            let max = self.find(hw, "Temperature", "Thermal Sensor Critical High Limit");
+            if let (Some(warn), Some(max)) = (warn, max) {
+                self.report(&own, move |read| Some(Limit::new(read(warn)?.max(RAM_WARNING), read(max)?)));
             }
         }
 
-        let temps: Vec<_> = rows.iter().filter_map(|row| row.temp).collect();
-        let high = self.derive("ram/high", Rule::Max(temps.clone()));
-        let low = self.derive("ram/low", Rule::Min(temps.clone()));
-        let avg = self.derive("ram/avg", Rule::Mean(temps));
+        let probes = probes(&rows);
+        let [high, low, avg] = self.figures("ram", &probes);
         let usage = self.find(total_hw, "Load", "Memory");
 
         let mut extras = Vec::new();
@@ -612,9 +769,6 @@ impl<'a> Builder<'a> {
             Some(hw) => format!("{} × {}", dimms.len(), short_dimm_name(&hw.name)),
             None => "System memory".into(),
         };
-        if let Some((warn, critical)) = limits {
-            self.limits.push(Limits { component: self.components.len(), warn, critical });
-        }
         self.components.push(Component {
             key: "ram".into(),
             kind: Kind::Memory,
@@ -624,8 +778,7 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage,
-            warn: 55.0,
-            critical: 85.0,
+            probes,
             rows,
             dies: Vec::new(),
             extras,
@@ -662,12 +815,27 @@ impl<'a> Builder<'a> {
             if rows.len() > first {
                 rows.last_mut().unwrap().extras = space;
             }
+            // A drive's limits go for its main sensor. Others can be anywhere inside, and hotter by design.
+            let main = probes(rows.get(first));
+            if hw.id.starts_with("/nvme") {
+                self.judge(&main, Limit::typical(70.0, 80.0));
+                let warn = self.find(hw, "Temperature", "Warning Temperature");
+                let max = self.find(hw, "Temperature", "Critical Temperature");
+                if let Some(max) = max {
+                    self.report(&main, move |read| {
+                        let max = read(max)?;
+                        Some(Limit::new(warn.and_then(read).unwrap_or(max - 10.0), max))
+                    });
+                }
+            } else if hw.id.starts_with("/hdd") {
+                self.judge(&main, Limit::typical(50.0, 60.0));
+            } else {
+                self.judge(&main, Limit::typical(60.0, 70.0));
+            }
         }
 
-        let temps: Vec<_> = rows.iter().filter_map(|row| row.temp).collect();
-        let high = self.derive("storage/high", Rule::Max(temps.clone()));
-        let low = self.derive("storage/low", Rule::Min(temps.clone()));
-        let avg = self.derive("storage/avg", Rule::Mean(temps));
+        let probes = probes(&rows);
+        let [high, low, avg] = self.figures("storage", &probes);
         // The busiest drive, as Task Manager shows it: a mean lets idle drives hide a saturated one.
         let usage = (!activity.is_empty()).then(|| self.derive("storage/usage", Rule::Max(activity)));
         self.components.push(Component {
@@ -679,8 +847,7 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage,
-            warn: 60.0,
-            critical: 75.0,
+            probes,
             rows,
             dies: Vec::new(),
             extras: Vec::new(),
@@ -698,7 +865,7 @@ impl<'a> Builder<'a> {
 
         let mut rows = Vec::new();
         let mut extras = Vec::new();
-        let mut counted = Vec::new();
+        let mut counted: Vec<Probe> = Vec::new();
         for hw in &chips {
             for sensor in self.of(hw) {
                 let label = board_label(board, &sensor.id).unwrap_or_else(|| sensor.name.replace('#', ""));
@@ -706,7 +873,7 @@ impl<'a> Builder<'a> {
                     "Temperature" => {
                         let row = self.temp_row(sensor, label.clone());
                         if !label.starts_with("CPU") {
-                            counted.extend(row.temp);
+                            counted.extend(probe(&row));
                         }
                         rows.push(row);
                     }
@@ -719,9 +886,8 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let high = self.derive("system/high", Rule::Max(counted.clone()));
-        let low = self.derive("system/low", Rule::Min(counted.clone()));
-        let avg = self.derive("system/avg", Rule::Mean(counted));
+        let [high, low, avg] = self.figures("system", &counted);
+        self.judge(&counted, Limit::typical(70.0, 90.0));
         self.components.push(Component {
             key: "system".into(),
             kind: Kind::System,
@@ -731,13 +897,46 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage: None,
-            warn: 70.0,
-            critical: 90.0,
+            probes: counted,
             rows,
             dies: Vec::new(),
             extras,
         });
     }
+}
+
+fn probe(row: &Row) -> Option<Probe> {
+    Some(Probe { name: row.label.clone(), temp: row.temp?, averaged: true })
+}
+
+fn probes<'r>(rows: impl IntoIterator<Item = &'r Row>) -> Vec<Probe> {
+    rows.into_iter().filter_map(probe).collect()
+}
+
+fn ten_below(max: f32) -> Limit {
+    Limit::new(max - 10.0, max)
+}
+
+/// What a processor should stay under, unless it reports that itself, as Intel's do.
+/// AMD's figures are "Max. Operating Temperature (Tjmax)" in its specifications.
+fn cpu_limit(name: &str) -> Limit {
+    let model = name.split(' ').find(|word| word.len() >= 4 && word.is_char_boundary(4) && word[..4].parse::<u32>().is_ok());
+    let known = match model {
+        _ if !name.contains("Ryzen") => None,
+        Some(model) if name.contains("Threadripper") => model.starts_with(['1', '2']).then_some(68.0),
+        Some(model) if model.starts_with('7') && model.ends_with("X3D") => Some(89.0),
+        Some("5500" | "5700X" | "5800X" | "5900X" | "5950X" | "5600X3D" | "5700X3D" | "5800X3D") => Some(90.0),
+        Some("5600X") => Some(95.0),
+        Some(model) if model.starts_with(['7', '9']) && ["", "X", "X3D"].contains(&&model[4..]) => Some(95.0),
+        _ => None,
+    };
+    let usual = if name.contains("Intel") { 100.0 } else { 95.0 };
+    known.map_or(Limit { typical: true, ..ten_below(usual) }, ten_below)
+}
+
+/// "CPU Core #3" becomes "Core 3", and "P-Core #3" becomes "P-Core 3".
+fn core_name(sensor: &str) -> String {
+    sensor.trim_start_matches("CPU ").replace('#', "")
 }
 
 fn is_summary(name: &str) -> bool {

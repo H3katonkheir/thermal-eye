@@ -1,7 +1,10 @@
 //! Things to click. Each can also be reached with Tab and pressed with Space or
 //! Enter, shows when it has the focus, and has a name for screen readers.
 
-use eframe::egui::{Align2, AsIdSalt, Color32, Id, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use eframe::egui::{
+    Align, Align2, AsIdSalt, Color32, FontId, Id, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
+    vec2,
+};
 
 use crate::theme::*;
 
@@ -38,6 +41,41 @@ pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
 /// Shows help over an area. Clicks still reach whatever is underneath.
 pub fn explain(ui: &Ui, rect: Rect, id: impl AsIdSalt, help: &str) {
     ui.interact(rect, ui.scope_id().with(("help", id)), Sense::hover()).on_hover_text(help);
+}
+
+pub fn text_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x
+}
+
+/// Shortens text with an ellipsis until it fits `max_width` as drawn in `font`.
+pub fn fit_text(ui: &Ui, text: &str, font: &FontId, max_width: f32) -> String {
+    if text_width(ui, text, font) <= max_width {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = |kept: usize| format!("{}…", chars[..kept].iter().collect::<String>().trim_end());
+    // The most characters that still fit with the ellipsis.
+    let (mut fits, mut too_many) = (0, chars.len());
+    while too_many - fits > 1 {
+        let middle = (fits + too_many) / 2;
+        if text_width(ui, &cut(middle), font) <= max_width {
+            fits = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    cut(fits)
+}
+
+/// Writes text, shortened to `max_width`. Pointing at shortened text shows all of
+/// it. Returns the area it takes.
+pub fn fitted(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32, max_width: f32) -> Rect {
+    let shown = fit_text(ui, text, &font, max_width);
+    let rect = write(ui.painter(), pos, Align::Min, &shown, font, color);
+    if shown != text {
+        explain(ui, rect, text, text);
+    }
+    rect
 }
 
 fn fill(ui: &Ui, rect: Rect, radius: f32, response: &Response, on: bool) {

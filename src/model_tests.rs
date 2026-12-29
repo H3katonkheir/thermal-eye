@@ -217,6 +217,29 @@ fn nothing_is_current_while_the_helper_is_not_connected() {
 }
 
 #[test]
+fn time_without_readings_counts_as_time() {
+    let mut monitor = monitor();
+    let start = Instant::now();
+    let read = |monitor: &mut Monitor, seconds: u64, celsius: f32| {
+        let values: Vec<_> = sensor_ids().iter().map(|_| Some(celsius)).collect();
+        monitor.apply_values(&values, start + std::time::Duration::from_secs(seconds));
+    };
+    // A minute of heat, eight hours of sleep, and cool again.
+    (0..60).for_each(|second| read(&mut monitor, second, 90.0));
+    read(&mut monitor, 8 * 3600, 40.0);
+    let high = component(&monitor, "cpu").high;
+    assert_eq!(monitor.stats(high, 300).high, Some(40.0), "that was last night");
+    assert_eq!(monitor.stats(high, 6 * 3600).high, Some(40.0));
+    assert_eq!(monitor.stats(high, 24 * 3600).high, Some(90.0));
+
+    // A helper that takes its time has missed nothing.
+    monitor.history.clear();
+    (0..20).for_each(|sample| read(&mut monitor, 8 * 3600 + 5 * sample, 50.0));
+    let points = monitor.history.series(high).points(60, 60, false);
+    assert_eq!(points.iter().filter(|point| !point.is_nan()).count(), 21);
+}
+
+#[test]
 fn closeness_puts_every_warning_in_the_same_place() {
     for limit in [Limit::new(84.0, 89.0), Limit::typical(50.0, 60.0), ten_below(100.0)] {
         assert_eq!((limit.closeness(20.0), limit.closeness(limit.warn), limit.closeness(limit.max)), (0.0, Limit::WARNING, 1.0));

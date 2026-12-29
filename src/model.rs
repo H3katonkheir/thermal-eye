@@ -1,6 +1,7 @@
 //! Turns the helper's flat sensor list into the components shown in the widget.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use serde::Deserialize;
 
@@ -18,6 +19,8 @@ const DISTANCE: &str = " Distance to TjMax";
 const RAM_WARNING: f32 = 65.0;
 /// How far a sensor has to drop below its warning for that to be over at once, in °C.
 const COOLED_BY: f32 = 3.0;
+/// Readings come every second. A pause of more seconds than this shows in the history.
+const MISSED: u64 = 5;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -308,6 +311,8 @@ pub struct Monitor {
     pub history: History,
     pub topology: Topology,
     bindings: Vec<Binding>,
+    /// When the last readings came in.
+    last_values: Option<Instant>,
     /// The CPU's clocks, and its power readings.
     cpu_activity: [Vec<SeriesId>; 2],
     derived: Vec<Derived>,
@@ -331,6 +336,7 @@ impl Monitor {
             history: History::default(),
             topology,
             bindings: Vec::new(),
+            last_values: None,
             cpu_activity: Default::default(),
             derived: Vec::new(),
             limits: HashMap::new(),
@@ -356,7 +362,7 @@ impl Monitor {
                 if matches!(self.link, Link::Starting) {
                     self.link = Link::Connected { elevated: self.elevated };
                 }
-                self.apply_values(&v);
+                self.apply_values(&v, Instant::now());
             }
             Ok(Message::Log { message }) => logfile::write(format!("Helper: {message}")),
             Err(e) => logfile::write(format!("Unreadable message from the helper: {e}")),
@@ -415,7 +421,13 @@ impl Monitor {
         });
     }
 
-    fn apply_values(&mut self, values: &[Option<f32>]) {
+    fn apply_values(&mut self, values: &[Option<f32>], now: Instant) {
+        // The PC slept, or the helper was gone. The time counts, or the last five minutes
+        // would go back to before that.
+        let missed = self.last_values.replace(now).map_or(0, |last| (now - last).as_secs());
+        if missed > MISSED {
+            self.history.skip(missed as usize - 1);
+        }
         for (binding, value) in self.bindings.iter().zip(values) {
             let Some(value) = value else { continue };
             if !binding.is_temperature || PLAUSIBLE_TEMP.contains(value) {

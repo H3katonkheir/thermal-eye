@@ -213,6 +213,15 @@ impl History {
         }
     }
 
+    /// Records that nothing came in for this many samples.
+    pub fn skip(&mut self, samples: usize) {
+        // After a day there is nothing left to push out.
+        let samples = samples.min(COARSE_SAMPLES * COARSE_SECONDS as usize);
+        for series in &mut self.series {
+            (0..samples).for_each(|_| series.push(f32::NAN));
+        }
+    }
+
     pub fn series(&self, id: SeriesId) -> &Series {
         &self.series[id]
     }

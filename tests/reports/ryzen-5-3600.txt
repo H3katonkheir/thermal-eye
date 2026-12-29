@@ -1,0 +1,94 @@
+Not from a real PC: named after the source of LibreHardwareMonitor 0.9.6, with made-up readings.
+Cores: 0-1 2-3 4-5 6-7 8-9 10-11
+L3 caches: 16 MB for 0-5; 16 MB for 6-11
+
+Sensors now:
+[Motherboard] MSI B450 TOMAHAWK MAX (MS-7C02) (/motherboard)
+[SuperIO] Nuvoton NCT6797D (/lpc/nct6797d/0)
+  Temperature/0   CPU Core                            55.50
+  Temperature/1   Temperature #1                      48.00
+  Temperature/2   Temperature #2                      36.00
+  Temperature/3   Temperature #3                      118.00
+  Temperature/4   Temperature #4                      21.00
+  Temperature/5   Temperature #5                      27.50
+  Temperature/6   Temperature #6                      110.00
+  Fan/0           Fan #1                              0.00
+  Fan/1           Fan #2                              1180.00
+  Fan/2           Fan #3                              742.00
+  Fan/3           Fan #4                              0.00
+  Fan/4           Fan #5                              0.00
+  Fan/5           Fan #6                              0.00
+  Fan/6           Fan #7                              0.00
+[Cpu] AMD Ryzen 5 3600 (/amdcpu/0)
+  Load/2          CPU Core #1 Thread #1               10.00
+  Load/3          CPU Core #1 Thread #2               11.00
+  Load/4          CPU Core #2 Thread #1               11.00
+  Load/5          CPU Core #2 Thread #2               12.00
+  Load/6          CPU Core #3 Thread #1               12.00
+  Load/7          CPU Core #3 Thread #2               13.00
+  Load/8          CPU Core #4 Thread #1               13.00
+  Load/9          CPU Core #4 Thread #2               14.00
+  Load/10         CPU Core #5 Thread #1               14.00
+  Load/11         CPU Core #5 Thread #2               15.00
+  Load/12         CPU Core #6 Thread #1               15.00
+  Load/13         CPU Core #6 Thread #2               16.00
+  Load/0          CPU Total                           13.00
+  Load/1          CPU Core Max                        16.00
+  Power/0         Package                             61.24
+  Clock/1         Cores (Average)                     3975.00
+  Clock/2         Cores (Average Effective)           812.00
+  Clock/6         Core #1                             3950.00
+  Clock/7         Core #1 (Effective)                 700.00
+  Power/1         Core #1 (SMU)                       2.50
+  Clock/8         Core #2                             3975.00
+  Clock/9         Core #2 (Effective)                 740.00
+  Power/2         Core #2 (SMU)                       2.75
+  Clock/10        Core #3                             4000.00
+  Clock/11        Core #3 (Effective)                 780.00
+  Power/3         Core #3 (SMU)                       3.00
+  Clock/12        Core #4                             3950.00
+  Clock/13        Core #4 (Effective)                 820.00
+  Power/4         Core #4 (SMU)                       3.25
+  Clock/14        Core #5                             3975.00
+  Clock/15        Core #5 (Effective)                 860.00
+  Power/5         Core #5 (SMU)                       3.50
+  Clock/16        Core #6                             4000.00
+  Clock/17        Core #6 (Effective)                 900.00
+  Power/6         Core #6 (SMU)                       3.75
+  Temperature/2   Core (Tctl/Tdie)                    62.25
+  Temperature/3   SoC                                 45.50
+  Temperature/4   CCD1 (Tdie)                         55.50
+  Clock/0         Bus Speed                           99.98
+  Clock/3         Fabric                              1799.60
+  Clock/4         Uncore                              1799.60
+  Clock/5         Memory                              1799.60
+[Memory] Virtual Memory (/vram)
+  Data/2          Memory Used                         12.60
+  Data/3          Memory Available                    6.50
+  Load/1          Memory                              41.30
+[Memory] Total Memory (/ram)
+  Data/0          Memory Used                         9.40
+  Data/1          Memory Available                    6.50
+  Load/0          Memory                              59.12
+[GpuNvidia] NVIDIA GeForce GTX 1660 SUPER (/gpu-nvidia/0)
+  Temperature/0   GPU Core                            51.00
+  Temperature/2   GPU Hot Spot                        60.00
+  Clock/0         GPU Core                            1905.00
+  Clock/4         GPU Memory                          7000.00
+  Fan/1           GPU Fan                             1240.00
+  Load/0          GPU Core                            37.00
+  Load/1          GPU Memory Controller               21.00
+  Load/2          GPU Video Engine                    0.00
+  Load/3          GPU Memory                          40.20
+  Power/0         GPU Package                         131.50
+  SmallData/0     GPU Memory Free                     3686.40
+  SmallData/1     GPU Memory Used                     2457.60
+  SmallData/2     GPU Memory Total                    6144.00
+[Storage] Samsung SSD 860 EVO 500GB (/ssd/0)
+  Temperature/0   Temperature                         33.00
+  Load/30         Used Space                          54.41
+  Data/31         Free Space                          212.00
+  Data/32         Total Space                         465.00
+  Load/51         Read Activity                       1.20
+  Load/52         Write Activity                      0.40
+  Load/53         Total Activity                      1.60

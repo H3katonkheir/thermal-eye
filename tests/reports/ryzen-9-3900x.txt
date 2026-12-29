@@ -1,0 +1,129 @@
+Not from a real PC: named after the source of LibreHardwareMonitor 0.9.6, with made-up readings.
+Cores: 0-1 2-3 4-5 6-7 8-9 10-11 12-13 14-15 16-17 18-19 20-21 22-23
+L3 caches: 16 MB for 0-5; 16 MB for 6-11; 16 MB for 12-17; 16 MB for 18-23
+
+Sensors now:
+[Motherboard] Gigabyte X570 AORUS PRO (/motherboard)
+[SuperIO] ITE IT8688E (/lpc/it8688e/0)
+  Temperature/0   System #1                           37.00
+  Temperature/1   External #1                         127.00
+  Temperature/2   CPU                                 61.00
+  Temperature/3   PCIe x16                            46.00
+  Temperature/4   VRM MOS                             58.00
+  Temperature/5   PCH                                 63.00
+  Fan/0           CPU Fan                             1318.00
+  Fan/1           System Fan #1                       803.00
+  Fan/2           System Fan #2                       0.00
+  Fan/3           PCH Fan                             2410.00
+  Fan/4           CPU Optional Fan                    0.00
+[SuperIO] ITE IT8791E/IT8792E/IT8795E (/lpc/it8792e/0)
+  Temperature/0   PCIe x8                             45.00
+  Temperature/1   External #2                         no reading
+  Temperature/2   System #2                           41.00
+  Fan/0           System Fan #5 / Pump                0.00
+  Fan/1           System Fan #6 / Pump                0.00
+  Fan/2           System Fan #4                       771.00
+[Cpu] AMD Ryzen 9 3900X (/amdcpu/0)
+  Load/2          CPU Core #1 Thread #1               60.00
+  Load/3          CPU Core #1 Thread #2               61.00
+  Load/4          CPU Core #2 Thread #1               60.00
+  Load/5          CPU Core #2 Thread #2               61.00
+  Load/6          CPU Core #3 Thread #1               60.00
+  Load/7          CPU Core #3 Thread #2               61.00
+  Load/8          CPU Core #4 Thread #1               60.00
+  Load/9          CPU Core #4 Thread #2               61.00
+  Load/10         CPU Core #5 Thread #1               60.00
+  Load/11         CPU Core #5 Thread #2               61.00
+  Load/12         CPU Core #6 Thread #1               60.00
+  Load/13         CPU Core #6 Thread #2               61.00
+  Load/14         CPU Core #7 Thread #1               20.00
+  Load/15         CPU Core #7 Thread #2               21.00
+  Load/16         CPU Core #8 Thread #1               20.00
+  Load/17         CPU Core #8 Thread #2               21.00
+  Load/18         CPU Core #9 Thread #1               20.00
+  Load/19         CPU Core #9 Thread #2               21.00
+  Load/20         CPU Core #10 Thread #1              20.00
+  Load/21         CPU Core #10 Thread #2              21.00
+  Load/22         CPU Core #11 Thread #1              20.00
+  Load/23         CPU Core #11 Thread #2              21.00
+  Load/24         CPU Core #12 Thread #1              20.00
+  Load/25         CPU Core #12 Thread #2              21.00
+  Load/0          CPU Total                           40.50
+  Load/1          CPU Core Max                        61.00
+  Power/0         Package                             61.24
+  Clock/1         Cores (Average)                     4125.00
+  Clock/2         Cores (Average Effective)           812.00
+  Clock/3         Core #1                             4100.00
+  Clock/4         Core #1 (Effective)                 700.00
+  Power/1         Core #1 (SMU)                       2.50
+  Clock/5         Core #2                             4125.00
+  Clock/6         Core #2 (Effective)                 740.00
+  Power/2         Core #2 (SMU)                       2.75
+  Clock/7         Core #3                             4150.00
+  Clock/8         Core #3 (Effective)                 780.00
+  Power/3         Core #3 (SMU)                       3.00
+  Clock/9         Core #4                             4100.00
+  Clock/10        Core #4 (Effective)                 820.00
+  Power/4         Core #4 (SMU)                       3.25
+  Clock/11        Core #5                             4125.00
+  Clock/12        Core #5 (Effective)                 860.00
+  Power/5         Core #5 (SMU)                       3.50
+  Clock/13        Core #6                             4150.00
+  Clock/14        Core #6 (Effective)                 900.00
+  Power/6         Core #6 (SMU)                       3.75
+  Clock/15        Core #7                             4100.00
+  Clock/16        Core #7 (Effective)                 940.00
+  Power/7         Core #7 (SMU)                       4.00
+  Clock/17        Core #8                             4125.00
+  Clock/18        Core #8 (Effective)                 980.00
+  Power/8         Core #8 (SMU)                       4.25
+  Clock/19        Core #9                             4150.00
+  Clock/20        Core #9 (Effective)                 1020.00
+  Power/9         Core #9 (SMU)                       4.50
+  Clock/21        Core #10                            4100.00
+  Clock/22        Core #10 (Effective)                1060.00
+  Power/10        Core #10 (SMU)                      4.75
+  Clock/23        Core #11                            4125.00
+  Clock/24        Core #11 (Effective)                1100.00
+  Power/11        Core #11 (SMU)                      5.00
+  Clock/25        Core #12                            4150.00
+  Clock/26        Core #12 (Effective)                1140.00
+  Power/12        Core #12 (SMU)                      5.25
+  Temperature/2   Core (Tctl/Tdie)                    68.00
+  Temperature/3   CCD1 (Tdie)                         61.25
+  Temperature/4   CCD2 (Tdie)                         55.75
+  Temperature/5   CCDs Max (Tdie)                     61.25
+  Temperature/6   CCDs Average (Tdie)                 58.50
+  Clock/0         Bus Speed                           99.98
+[Memory] Virtual Memory (/vram)
+  Data/2          Memory Used                         17.30
+  Data/3          Memory Available                    17.80
+  Load/1          Memory                              41.30
+[Memory] Total Memory (/ram)
+  Data/0          Memory Used                         14.10
+  Data/1          Memory Available                    17.80
+  Load/0          Memory                              44.20
+[GpuNvidia] NVIDIA GeForce RTX 3080 (/gpu-nvidia/0)
+  Temperature/0   GPU Core                            63.00
+  Temperature/2   GPU Hot Spot                        74.50
+  Clock/0         GPU Core                            1905.00
+  Clock/4         GPU Memory                          7000.00
+  Fan/1           GPU Fan 1                           0.00
+  Fan/2           GPU Fan 2                           1425.00
+  Fan/3           GPU Fan 3                           1390.00
+  Load/0          GPU Core                            37.00
+  Load/1          GPU Memory Controller               21.00
+  Load/2          GPU Video Engine                    0.00
+  Load/3          GPU Memory                          40.20
+  Power/0         GPU Package                         131.50
+  SmallData/0     GPU Memory Free                     6144.00
+  SmallData/1     GPU Memory Used                     4096.00
+  SmallData/2     GPU Memory Total                    10240.00
+[Storage] Samsung SSD 970 EVO Plus 1TB (/nvme/0)
+  Temperature/0   Temperature                         44.00
+  Load/30         Used Space                          58.43
+  Data/31         Free Space                          387.00
+  Data/32         Total Space                         931.00
+  Load/51         Read Activity                       1.20
+  Load/52         Write Activity                      0.40
+  Load/53         Total Activity                      1.60

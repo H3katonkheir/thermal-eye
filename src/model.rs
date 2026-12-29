@@ -140,7 +140,7 @@ pub struct Row {
 pub struct Core {
     pub key: String,
     pub label: String,
-    /// Intel has a sensor in each core, AMD one for each die.
+    /// Intel has a sensor in each core. AMD mostly has one for each die.
     pub temp: Option<SeriesId>,
     pub usage: SeriesId,
     pub clock: Option<SeriesId>,
@@ -546,9 +546,9 @@ impl<'a> Builder<'a> {
         Some(Extra::Reading { label: label.into(), series, unit })
     }
 
-    /// CPU temperatures come from Tctl and the CCD dies. Tctl is the control
-    /// value the fans follow, not a die reading, so it counts towards the high
-    /// but only stands in for the average when there are no die sensors.
+    /// The average is of the dies on AMD, and of the cores on Intel. The control value
+    /// that AMD's fans follow and Intel's package sensor count towards the high, and
+    /// only stand in for the average when there is nothing else.
     fn cpu(&mut self) {
         let Some(hw) = self.hardware.iter().find(|h| h.kind == "Cpu") else { return };
 
@@ -570,14 +570,32 @@ impl<'a> Builder<'a> {
                 let row = self.temp_row(sensor, format!("CCD{die}"));
                 die_temps.insert(die, row);
             } else {
-                let label = if sensor.name.contains("Tctl") { "Tctl".into() } else { sensor.name.clone() };
-                rows.push(self.temp_row(sensor, label));
+                let label = match sensor.name.as_str() {
+                    "Core (Tctl/Tdie)" | "Core (Tctl)" => "Tctl",
+                    "Core (Tdie)" => "Tdie",
+                    name => name,
+                };
+                rows.push(self.temp_row(sensor, label.to_owned()));
             }
         }
 
         let mut probes = probes(die_temps.values());
-        let has_dies = !probes.is_empty();
-        probes.extend(rows.iter().filter_map(|row| Some(Probe { averaged: !has_dies, ..probe(row)? })));
+        let has_tdie = rows.iter().any(|row| row.label == "Tdie");
+        for row in &rows {
+            let averaged = match row.label.as_str() {
+                // Where Tdie comes separately, Tctl is that plus up to 27° for the fans.
+                "Tctl" if has_tdie => continue,
+                "Tctl" | "CPU Package" => false,
+                "Tdie" | "CPU Core" | "CPU Cores" => true,
+                name if name.contains("Core #") => true,
+                // Listed only: without knowing what it is, it could be anything.
+                _ => continue,
+            };
+            probes.extend(probe(row).map(|probe| Probe { averaged, ..probe }));
+        }
+        if !probes.iter().any(|probe| probe.averaged) {
+            probes.iter_mut().for_each(|probe| probe.averaged = true);
+        }
         let [high, low, avg] = self.figures("cpu", &probes);
         self.judge(&probes, cpu_limit(&hw.name));
         if !distances.is_empty() {
@@ -588,9 +606,11 @@ impl<'a> Builder<'a> {
         }
 
         let dies = self.cpu_dies(hw, &die_temps);
-        // The cores show their own.
-        let in_cores: Vec<SeriesId> = dies.iter().flat_map(|die| &die.cores).filter_map(|core| core.temp).collect();
-        rows.retain(|row| !row.temp.is_some_and(|temp| in_cores.contains(&temp)));
+        rows.extend(die_temps.into_values());
+        // The dies and cores show their own.
+        let cores = dies.iter().flat_map(|die| &die.cores).filter_map(|core| core.temp);
+        let shown: Vec<SeriesId> = dies.iter().filter_map(|die| die.row.temp).chain(cores).collect();
+        rows.retain(|row| !row.temp.is_some_and(|temp| shown.contains(&temp)));
         let usage = self.find(hw, "Load", "CPU Total");
         let extras = [
             // "Package" is AMD; Intel names the same figure "CPU Package".
@@ -614,19 +634,29 @@ impl<'a> Builder<'a> {
         });
     }
 
+    /// The cores by die, as far as the sensors and the L3 caches tell. Since Zen 3 a die
+    /// has one cache, and before that it had two, each for half of its cores.
     fn cpu_dies(&mut self, hw: &HardwareDef, temps: &BTreeMap<usize, Row>) -> Vec<Die> {
-        let threads = self.cpu_threads(hw);
-
-        // Group physical cores by L3 domain; one group if the layout is unknown.
+        let caches = &self.topology.l3;
+        // How many caches go together. None if they don't fit the dies, for one group of cores.
+        let together = match temps.len() {
+            0 => Some(1),
+            dies => (!caches.is_empty() && caches.len().is_multiple_of(dies)).then_some(caches.len() / dies),
+        };
         let mut groups: BTreeMap<usize, Vec<(usize, Vec<SeriesId>)>> = BTreeMap::new();
-        for (core, series) in threads {
+        for (core, series) in self.cpu_threads(hw) {
             let processor = self.topology.cores.get(core).and_then(|c| c.first().copied());
-            let group = processor.and_then(|p| self.topology.l3_of(p)).unwrap_or(0);
-            groups.entry(group).or_default().push((core, series));
+            let cache = processor.and_then(|p| self.topology.l3_of(p)).unwrap_or(0);
+            groups.entry(together.map_or(0, |together| cache / together)).or_default().push((core, series));
         }
 
-        let largest = self.topology.l3.iter().map(|d| d.size_mb).max().unwrap_or(0);
-        let smallest = self.topology.l3.iter().map(|d| d.size_mb).min().unwrap_or(0);
+        let sizes = |group: usize| -> Vec<u32> {
+            let of_group = caches.chunks(together.unwrap_or(caches.len()).max(1)).nth(group);
+            of_group.unwrap_or_default().iter().map(|cache| cache.size_mb).collect()
+        };
+        let total = |group: &usize| sizes(*group).iter().sum::<u32>();
+        let smallest = groups.keys().map(total).min();
+        let split = groups.len() > 1;
 
         let mut dies = Vec::new();
         for (group, members) in groups {
@@ -635,24 +665,28 @@ impl<'a> Builder<'a> {
             let all: Vec<SeriesId> = members.iter().flat_map(|(_, s)| s.iter().copied()).collect();
             let usage = self.derive(&format!("die/{number}/usage"), Rule::Mean(all));
 
-            // Intel has no per-die temperature and one shared L3, so "CCD" would mislead.
-            let default_label = if hw.name.contains("Intel") { "Cores".to_owned() } else { format!("CCD{number}") };
-            let mut row = temps.get(&number).cloned().unwrap_or(Row {
+            // The sensors are numbered by position, and not every position has a die.
+            let sensor = together.and_then(|_| temps.values().nth(group)).cloned();
+            let mut row = sensor.unwrap_or_else(|| Row {
                 key: format!("die:{number}"),
-                label: default_label,
+                // AMD calls the cores around an L3 cache a CCX.
+                label: if split && !hw.name.contains("Intel") { format!("CCX{number}") } else { "Cores".to_owned() },
                 temp: None,
                 usage: None,
                 extras: Vec::new(),
             });
             row.usage = Some(usage);
 
-            let size_mb = self.topology.l3.get(group).map_or(0, |d| d.size_mb);
-            let note = (size_mb > 0).then(|| {
-                if size_mb == largest && largest > smallest {
-                    format!("{size_mb} MB L3 · V-Cache")
-                } else {
-                    format!("{size_mb} MB L3")
-                }
+            let sizes = sizes(group);
+            let note = sizes.first().filter(|&&size| size > 0).map(|size| {
+                let same = sizes.iter().all(|other| other == size);
+                let size = match sizes.len() {
+                    1 => size.to_string(),
+                    count if same => format!("{count} × {size}"),
+                    _ => sizes.iter().map(u32::to_string).collect::<Vec<_>>().join(" + "),
+                };
+                let stacked = hw.name.contains("X3D") && smallest.is_some_and(|smallest| total(&group) > smallest);
+                format!("{size} MB L3{}", if stacked { " · V-Cache" } else { "" })
             });
             dies.push(Die { row, note, cores });
         }
@@ -668,22 +702,27 @@ impl<'a> Builder<'a> {
             .or_else(|| self.find(hw, "Clock", &name))
             .or_else(|| Some(self.nth_core(hw, "Clock", core)?.0));
         let power = self.find(hw, "Power", &format!("{name} (SMU)")).or_else(|| self.find(hw, "Power", &name));
-        let temp = self.nth_core(hw, "Temperature", core);
+        let (temp, label) = match self.find(hw, "Temperature", &name) {
+            Some(temp) => (Some(temp), None),
+            None => self.nth_core(hw, "Temperature", core).unzip(),
+        };
         Core {
             key: format!("core:{n}"),
-            label: temp.as_ref().map_or(format!("Core {n}"), |(_, label)| label.clone()),
-            temp: temp.map(|(id, _)| id),
+            label: label.unwrap_or_else(|| format!("Core {n}")),
+            temp,
             usage: self.derive(&format!("core/{n}/usage"), Rule::Mean(threads)),
             clock,
             power,
         }
     }
 
-    /// AMD names a core's clock `Core #n`; Intel names it `CPU Core #n`, `P-Core #n`
-    /// or `E-Core #n`, one per core in core order, so fall back to the nth of those.
-    /// The same goes for Intel's temperatures. Comes with what to call the core.
+    /// The clock or temperature of a core on Intel, and what to call that core. They are
+    /// named `CPU Core #n`, `P-Core #n` or `E-Core #n`, with one for each core, in order.
+    /// AMD's `Core #n` is found by its number, and can be missing.
     fn nth_core(&mut self, hw: &HardwareDef, kind: &str, core: usize) -> Option<(SeriesId, String)> {
-        let is_core = |s: &&SensorDef| s.kind == kind && s.name.contains("Core #") && !s.name.ends_with(DISTANCE);
+        let is_core = |s: &&SensorDef| {
+            s.kind == kind && s.name.contains("Core #") && !s.name.starts_with("Core #") && !s.name.ends_with(DISTANCE)
+        };
         let sensor = self.of(hw).into_iter().filter(is_core).nth(core)?;
         Some((self.history.id(&sensor.id), core_name(&sensor.name)))
     }
@@ -745,11 +784,12 @@ impl<'a> Builder<'a> {
             ) {
                 extras.push(Extra::Capacity { label: "VRAM".into(), used, total, to_gb: 1.0 / 1024.0 });
             }
-            // A card with more than one fan names them "GPU Fan 1", "GPU Fan 2", …
-            extras.extend(
-                self.reading(hw, "Fan", "GPU Fan", "Fan", Unit::Rpm)
-                    .or_else(|| self.reading(hw, "Fan", "GPU Fan 1", "Fan", Unit::Rpm)),
-            );
+            // The fastest, whatever the library calls them: they can stop one by one.
+            let fans: Vec<_> = sensors.iter().filter(|s| s.kind == "Fan").map(|s| self.history.id(&s.id)).collect();
+            if !fans.is_empty() {
+                let series = self.derive(&format!("{key}/fan"), Rule::Max(fans));
+                extras.push(Extra::Reading { label: "Fan".into(), series, unit: Unit::Rpm });
+            }
 
             self.components.push(Component {
                 key,
@@ -889,10 +929,11 @@ impl<'a> Builder<'a> {
         });
     }
 
-    /// Motherboard sensors. The sensor on the CPU socket is listed but kept out of
-    /// the figures, otherwise the System row would just repeat the CPU row.
+    /// Motherboard sensors. All are listed, but only those on the board itself count.
     fn system(&mut self) {
-        let chips: Vec<_> = self.hardware.iter().filter(|h| h.kind == "SuperIO").collect();
+        // On many ASUS boards a second chip has the sensors of the board itself.
+        let is_chip = |h: &&HardwareDef| ["SuperIO", "EmbeddedController"].contains(&h.kind.as_str());
+        let chips: Vec<_> = self.hardware.iter().filter(is_chip).collect();
         if chips.is_empty() {
             return;
         }
@@ -907,7 +948,7 @@ impl<'a> Builder<'a> {
                 match sensor.kind.as_str() {
                     "Temperature" => {
                         let row = self.temp_row(sensor, label.clone());
-                        if !label.starts_with("CPU") {
+                        if is_board_part(&label) {
                             counted.extend(probe(&row));
                         }
                         rows.push(row);
@@ -948,6 +989,15 @@ fn probes<'r>(rows: impl IntoIterator<Item = &'r Row>) -> Vec<Probe> {
     rows.into_iter().filter_map(probe).collect()
 }
 
+/// Whether a motherboard sensor is named after a part of the board. The CPU has its own row.
+/// The rest are inputs for something to connect to, with names such as "Temperature 3" or
+/// "Auxiliary", and can read a steady 118° when nothing is.
+fn is_board_part(label: &str) -> bool {
+    const PARTS: [&str; 12] =
+        ["Motherboard", "System", "Chipset", "PCH", "bridge", "VRM", "VREG", "MOS", "SoC", "PCI", "M2", "M.2"];
+    !label.contains("CPU") && (label == "EC" || PARTS.iter().any(|part| label.contains(part)))
+}
+
 fn ten_below(max: f32) -> Limit {
     Limit::new(max - 10.0, max)
 }
@@ -962,6 +1012,7 @@ fn cpu_limit(name: &str) -> Limit {
         Some(model) if model.starts_with('7') && model.ends_with("X3D") => Some(89.0),
         Some("5500" | "5700X" | "5800X" | "5900X" | "5950X" | "5600X3D" | "5700X3D" | "5800X3D") => Some(90.0),
         Some("5600X") => Some(95.0),
+        Some("2700X") => Some(85.0),
         Some(model) if model.starts_with(['7', '9']) && ["", "X", "X3D"].contains(&&model[4..]) => Some(95.0),
         _ => None,
     };

@@ -31,6 +31,7 @@ use windows::core::{Error, PCWSTR, w};
 
 use crate::autostart;
 use crate::driver::{self, GraphicsDriver};
+use crate::launcher;
 use crate::logfile;
 use crate::model::{Link, Monitor};
 use crate::update;
@@ -238,7 +239,7 @@ pub fn replay(path: PathBuf, monitor: Arc<Mutex<Monitor>>, ctx: egui::Context) -
     commands
 }
 
-fn helper_path() -> Option<PathBuf> {
+pub fn helper_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let installed = dir.join(HELPER);
@@ -246,7 +247,8 @@ fn helper_path() -> Option<PathBuf> {
         return Some(installed);
     }
     // Running from target/{debug,release} during development.
-    let dev = dir.parent()?.parent()?.join("sensors/bin/Release/net10.0-windows/win-x64").join(HELPER);
+    let target = dir.parent().filter(|parent| parent.ends_with("target"))?;
+    let dev = target.parent()?.join("sensors/bin/Release/net10.0-windows/win-x64").join(HELPER);
     dev.exists().then_some(dev)
 }
 
@@ -346,17 +348,20 @@ fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch, graphics:
         };
     };
 
-    let process = if launch == Launch::Task {
-        if !autostart::run_task() {
-            return Ended::TaskFailed;
-        }
-        None
-    } else {
-        match self::launch(&helper, &format!("--pipe {name}"), launch == Launch::Elevated) {
-            Ok(process) => Some(process),
-            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ended::Declined,
-            Err(e) => return Ended::Failed(format!("Could not start the sensor helper: {}", e.message())),
-        }
+    let arguments = format!("--pipe {name}");
+    let started = match launch {
+        Launch::Task if autostart::run_task() => Ok(None),
+        Launch::Task => return Ended::TaskFailed,
+        Launch::Elevated => std::env::current_exe()
+            .map_err(Error::from)
+            .and_then(|app| self::launch(&app, &format!("{} {arguments}", launcher::FLAG), true))
+            .map(Some),
+        Launch::Plain => self::launch(&helper, &arguments, false).map(Some),
+    };
+    let process = match started {
+        Ok(process) => process,
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ended::Declined,
+        Err(e) => return Ended::Failed(format!("Could not start the sensor helper: {}", e.message())),
     };
 
     let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {

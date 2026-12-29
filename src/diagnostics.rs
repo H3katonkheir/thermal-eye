@@ -9,7 +9,7 @@ use std::fmt::Write;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{PCWSTR, w};
 
-use crate::driver;
+use crate::driver::{self, PawnIo};
 use crate::logfile;
 use crate::model::{Link, Monitor};
 use crate::update;
@@ -76,7 +76,11 @@ pub fn report(monitor: &Monitor) -> String {
     let _ = writeln!(app, "Thermal Eye {} ({install})", update::CURRENT_VERSION);
     let _ = writeln!(app, "{}", windows_version());
     let _ = writeln!(app, "Sensors: {}, started via {}", link_text(&monitor.link), monitor.launch);
-    let _ = writeln!(app, "PawnIO driver: {}", if driver::is_installed() { "installed" } else { "not installed" });
+    let pawnio = match PawnIo::find() {
+        PawnIo::Missing => "not installed".to_owned(),
+        _ => driver::pawnio_version().unwrap_or_else(|| "installed".to_owned()),
+    };
+    let _ = writeln!(app, "PawnIO driver: {pawnio}");
     let _ = writeln!(app, "Start with Windows: {}", if monitor.autostart { "on" } else { "off" });
     let _ = writeln!(app, "Update status: {:?}", monitor.update);
     let log = logfile::recent().join("\n");

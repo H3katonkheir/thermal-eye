@@ -12,6 +12,7 @@ use eframe::egui::{
 use crate::bridge::Command;
 use crate::config::{self, Config};
 use crate::controls::*;
+use crate::driver::PawnIo;
 use crate::graph::{self, Line, Measure, Plot, Threshold};
 use crate::history::Series;
 use crate::logo;
@@ -401,26 +402,39 @@ impl ThermalEye {
         read_out(ui, bar, "notice", &notice.text);
 
         let close = Rect::from_center_size(pos2(bar.right() - 16.0, y), Vec2::splat(24.0));
-        let mut right = if notice.dismissable { close.left() } else { bar.right() } - 4.0;
-        let mut done = false;
+        let mut right = if notice.closes == Closes::Never { bar.right() } else { close.left() } - 4.0;
         if let Some((label, command)) = notice.action {
             let width = text_width(ui, label, &strong(SMALL)) + 24.0;
             let place = Rect::from_min_max(pos2(right - width, y - 12.0), pos2(right, y + 12.0));
             if button(ui, place, label) {
-                let _ = self.commands.send(command);
-                done = true;
+                self.ask_for(command);
+                if notice.closes == Closes::WhenSeen {
+                    self.saw_update();
+                }
             }
             right = place.left() - 8.0;
         }
-        if notice.dismissable {
-            done |= icon_button(ui, close, icon::CLOSE, 9.0, None, "Dismiss");
+        if notice.closes != Closes::Never && icon_button(ui, close, icon::CLOSE, 9.0, None, "Dismiss") {
+            match notice.closes {
+                Closes::ForGood(key) => self.config.dismissed.push(key.to_owned()),
+                _ => self.saw_update(),
+            }
         }
         let left = bar.left() + 30.0;
         fitted(ui, pos2(left, baseline(y, MEDIUM)), &notice.text, body(MEDIUM), TEXT, right - left);
-        if done && notice.dismissable {
-            self.just_updated = false;
-            self.config.seen_version = Some(update::CURRENT_VERSION.to_owned());
+    }
+
+    fn saw_update(&mut self) {
+        self.just_updated = false;
+        self.config.seen_version = Some(update::CURRENT_VERSION.to_owned());
+    }
+
+    fn ask_for(&mut self, command: Command) {
+        if matches!(command, Command::Connect) {
+            // Someone who wants access after all can be asked for it again.
+            self.config.dismissed.retain(|key| key != config::NO_ACCESS);
         }
+        let _ = self.commands.send(command);
     }
 
     fn graph_lines(&self, monitor: &Monitor, seconds: u32, columns: usize) -> Vec<Line> {
@@ -592,12 +606,14 @@ impl ThermalEye {
 
         let mut history_pressed = false;
 
-        let notice = current_notice(&monitor, compact).or_else(|| self.just_updated.then(updated_notice));
+        // One about the sensors and one about updates at most, so that neither hides the other.
+        let sensors = sensor_notice(&monitor, compact).filter(|notice| !notice.is_among(&self.config.dismissed));
+        let notices = [sensors, update_notice(&monitor, compact, self.just_updated)];
         let items = if settings { Vec::new() } else { self.items(&monitor) };
         let table_h: f32 = items.iter().map(|item| item.height(&grid)).sum();
         let mut fixed: f32 = [
             grid.size.title_h + BOTTOM_PAD,
-            if notice.is_some() { NOTICE_H } else { 0.0 },
+            NOTICE_H * notices.iter().flatten().count() as f32,
             if settings { 0.0 } else { grid.size.header_h },
             if graph { GRAPH_CONTROLS_H + GRAPH_PLOT_H } else { 0.0 },
             if tip { GRAPH_TIP_H } else { 0.0 },
@@ -609,9 +625,11 @@ impl ThermalEye {
         let visible_table_h = table_h.min(room);
 
         self.title_bar(ui, &grid);
-        // The notice and the settings can both offer to install an update, so each has its own IDs.
-        if let Some(notice) = notice {
-            ui.push_id("notice", |ui| self.notice(ui, &grid, notice));
+        // The notices and the settings can offer the same thing, so each has its own IDs.
+        for (index, notice) in notices.into_iter().enumerate() {
+            if let Some(notice) = notice {
+                ui.push_id(("notice", index), |ui| self.notice(ui, &grid, notice));
+            }
         }
         if settings {
             // Settings take the whole window, in place of the table and graph.
@@ -682,48 +700,80 @@ struct Notice {
     action: Option<(&'static str, Command)>,
     /// Something is wrong, rather than under way or on offer.
     problem: bool,
-    dismissable: bool,
+    closes: Closes,
+}
+
+/// Whether the user can close a notice, and what that means.
+#[derive(Clone, Copy, PartialEq)]
+enum Closes {
+    /// It goes once what it says is over.
+    Never,
+    /// News, which pressing its button deals with as well.
+    WhenSeen,
+    /// They know, and can live with it. The settings go on saying it. Comes with its
+    /// name in `Config::dismissed`.
+    ForGood(&'static str),
 }
 
 impl Notice {
     fn new(problem: bool, text: impl Into<String>, action: Option<(&'static str, Command)>) -> Self {
-        Self { text: text.into(), action, problem, dismissable: false }
+        Self { text: text.into(), action, problem, closes: Closes::Never }
+    }
+
+    fn is_among(&self, dismissed: &[String]) -> bool {
+        matches!(self.closes, Closes::ForGood(key) if config::contains(dismissed, key))
     }
 }
 
-/// Shown once after an update, until it is opened or dismissed.
-fn updated_notice() -> Notice {
-    let text = format!("Updated to version {}", update::CURRENT_VERSION);
-    Notice { dismissable: true, ..Notice::new(false, text, Some(("What's new", Command::OpenReleaseNotes))) }
-}
-
-/// Sensor problems come first: an update can wait, missing readings cannot.
+/// What stands between the user and their readings, and what to do about it.
 /// The compact view is narrower, so it gets the short wording.
-fn current_notice(monitor: &Monitor, compact: bool) -> Option<Notice> {
-    let fit = |short: &str, long: &str| if compact { short } else { long }.to_owned();
-    let sensors = match &monitor.link {
-        Link::Connected { elevated: true } if monitor.driver_missing => {
-            let text = fit("Some sensors need PawnIO", "CPU, RAM and board temperatures need the PawnIO driver");
-            Some(Notice::new(true, text, Some(("Get PawnIO", Command::OpenDriverPage))))
-        }
-        Link::Connected { elevated: true } if monitor.components.is_empty() => Some(Notice::new(false, "Reading sensors…", None)),
-        Link::Connected { elevated: true } => None,
-        Link::Connected { elevated: false } => {
-            let text = fit("Some sensors need admin access", "CPU, RAM and board temperatures need admin access");
-            Some(Notice::new(true, text, Some(("Grant access", Command::Connect))))
-        }
+fn sensor_notice(monitor: &Monitor, compact: bool) -> Option<Notice> {
+    let lacks = |key, short: &str, long: &str, action| {
+        let text = if compact { short } else { long };
+        Some(Notice { closes: Closes::ForGood(key), ..Notice::new(true, text, Some(action)) })
+    };
+    match &monitor.link {
         Link::Starting => Some(Notice::new(false, "Starting sensors…", None)),
         Link::AwaitingConsent => Some(Notice::new(false, "Waiting for the Windows permission prompt…", None)),
         Link::Lost(reason) => Some(Notice::new(true, reason.clone(), Some(("Reconnect", Command::Connect)))),
-    };
-    sensors.or_else(|| match &monitor.update {
+        Link::Connected { elevated: false } => {
+            let action = ("Grant access", Command::Connect);
+            lacks(config::NO_ACCESS, "Needs admin access", "CPU, RAM and board temperatures need admin access", action)
+        }
+        Link::Connected { elevated: true } => {
+            let get = ("Get PawnIO", Command::OpenDriverPage);
+            match monitor.pawnio {
+                PawnIo::Missing => {
+                    lacks(config::NO_DRIVER, "Needs PawnIO", "CPU, RAM and board temperatures need the PawnIO driver", get)
+                }
+                PawnIo::Outdated => {
+                    lacks(config::NO_DRIVER, "PawnIO is too old", "CPU, RAM and board temperatures need a newer PawnIO", get)
+                }
+                PawnIo::Installed if monitor.components.is_empty() => Some(Notice::new(false, "Reading sensors…", None)),
+                PawnIo::Installed if monitor.cpu_stays_blank() => {
+                    let action = ("What helps", Command::OpenHelp);
+                    lacks(config::NO_CPU_TEMPERATURE, "No CPU temperature", "No CPU temperature is coming in", action)
+                }
+                PawnIo::Installed => None,
+            }
+        }
+    }
+}
+
+/// An update to install, or else the one that was, until its news is opened or closed.
+fn update_notice(monitor: &Monitor, compact: bool, just_updated: bool) -> Option<Notice> {
+    match &monitor.update {
         UpdateState::Ready(version) => {
-            let text = fit(&format!("Update {version} ready"), &format!("Version {version} is ready to install"));
+            let text = if compact { format!("Update {version} ready") } else { format!("Version {version} is ready to install") };
             Some(Notice::new(false, text, Some(("Install", Command::InstallUpdate))))
         }
         UpdateState::Installing(version) => Some(Notice::new(false, format!("Installing {version}…"), None)),
+        _ if just_updated => {
+            let text = format!("Updated to version {}", update::CURRENT_VERSION);
+            Some(Notice { closes: Closes::WhenSeen, ..Notice::new(false, text, Some(("What's new", Command::OpenReleaseNotes))) })
+        }
         _ => None,
-    })
+    }
 }
 
 #[path = "app_table.rs"]

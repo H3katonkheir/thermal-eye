@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
+use crate::driver::PawnIo;
 use crate::history::{History, SeriesId, Stats};
 use crate::logfile;
 use crate::topology::Topology;
@@ -21,6 +22,8 @@ const RAM_WARNING: f32 = 65.0;
 const COOLED_BY: f32 = 3.0;
 /// Readings come every second. A pause of more seconds than this shows in the history.
 const MISSED: u64 = 5;
+/// Samples without a CPU temperature before something must be wrong.
+const BLANK: u32 = 30;
 
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -301,8 +304,8 @@ pub struct Monitor {
     elevated: bool,
     /// "Start with Windows" is on.
     pub autostart: bool,
-    /// The PawnIO driver is not installed, so most temperatures are unavailable.
-    pub driver_missing: bool,
+    /// The driver that most temperatures are read through.
+    pub pawnio: PawnIo,
     pub update: UpdateState,
     /// How the helper was started, for the diagnostics report.
     pub launch: &'static str,
@@ -313,6 +316,9 @@ pub struct Monitor {
     bindings: Vec<Binding>,
     /// When the last readings came in.
     last_values: Option<Instant>,
+    cpu_temperatures: Vec<SeriesId>,
+    /// Samples in a row without any of those.
+    cpu_blank: u32,
     /// The CPU's clocks, and its power readings.
     cpu_activity: [Vec<SeriesId>; 2],
     derived: Vec<Derived>,
@@ -328,7 +334,7 @@ impl Monitor {
             link: Link::Starting,
             elevated: false,
             autostart: false,
-            driver_missing: false,
+            pawnio: PawnIo::Installed,
             update: UpdateState::Idle,
             launch: "not started",
             hardware: Vec::new(),
@@ -337,6 +343,8 @@ impl Monitor {
             topology,
             bindings: Vec::new(),
             last_values: None,
+            cpu_temperatures: Vec::new(),
+            cpu_blank: 0,
             cpu_activity: Default::default(),
             derived: Vec::new(),
             limits: HashMap::new(),
@@ -413,12 +421,14 @@ impl Monitor {
             })
             .collect();
         let cpus: Vec<&str> = hardware.iter().filter(|item| item.kind == "Cpu").map(|item| item.id.as_str()).collect();
-        self.cpu_activity = ["Clock", "Power"].map(|kind| {
+        let [temperatures, clocks, powers] = ["Temperature", "Clock", "Power"].map(|kind| {
             let of_kind = |sensor: &&SensorDef| sensor.kind == kind && cpus.contains(&sensor.hw.as_str());
             // The bus runs at its speed whatever the CPU does.
             let sensors = sensors.iter().filter(of_kind).filter(|sensor| sensor.name != "Bus Speed");
-            sensors.map(|sensor| self.history.id(&sensor.id)).collect()
+            sensors.map(|sensor| self.history.id(&sensor.id)).collect::<Vec<_>>()
         });
+        (self.cpu_temperatures, self.cpu_activity) = (temperatures, [clocks, powers]);
+        self.cpu_blank = 0;
     }
 
     fn apply_values(&mut self, values: &[Option<f32>], now: Instant) {
@@ -440,6 +450,8 @@ impl Monitor {
                 sensors.iter().for_each(|&sensor| self.history.set(sensor, f32::NAN));
             }
         }
+        let is_blank = |sensor: &SeriesId| self.history.pending(*sensor).is_nan();
+        self.cpu_blank = if self.cpu_temperatures.iter().all(is_blank) { self.cpu_blank + 1 } else { 0 };
         for rule in &self.derived {
             self.history.set(rule.out, rule.compute(&self.history));
         }
@@ -454,6 +466,16 @@ impl Monitor {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.link, Link::Connected { .. })
+    }
+
+    /// The driver would give more readings than there are now.
+    pub fn lacks_driver(&self) -> bool {
+        self.link == Link::Connected { elevated: true } && self.pawnio != PawnIo::Installed
+    }
+
+    /// Everything is there to read the CPU's temperature, and still none comes.
+    pub fn cpu_stays_blank(&self) -> bool {
+        self.link == Link::Connected { elevated: true } && self.pawnio == PawnIo::Installed && self.cpu_blank >= BLANK
     }
 
     /// Without `now` while nothing comes in: an old reading looks just like a live one.

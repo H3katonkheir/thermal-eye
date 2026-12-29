@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{ViewportBuilder, ViewportCommand};
 
 use app::{INITIAL_HEIGHT, ThermalEye};
+use bridge::Elevation;
 use config::Config;
 use model::Monitor;
 use topology::Topology;
@@ -90,9 +91,16 @@ fn main() -> eframe::Result {
 
             let ctx = creation.egui_ctx.clone();
             let monitor = Arc::new(Mutex::new(Monitor::new(Topology::read())));
+            let elevation = if flag("--no-elevate") {
+                Elevation::None
+            } else if config.asks_for_access() {
+                Elevation::Ask
+            } else {
+                Elevation::Quiet
+            };
             let commands = match replay {
                 Some(path) => bridge::replay(path, monitor.clone(), ctx.clone()),
-                None => bridge::start(monitor.clone(), ctx.clone(), !flag("--no-elevate"), check_updates),
+                None => bridge::start(monitor.clone(), ctx.clone(), elevation, check_updates),
             };
             let tray = Tray::start(monitor.clone(), &config, window::handle(creation));
             Ok(Box::new(ThermalEye::new(&ctx, monitor, commands, config).with_tray(tray)))

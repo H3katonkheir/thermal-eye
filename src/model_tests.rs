@@ -240,6 +240,25 @@ fn time_without_readings_counts_as_time() {
 }
 
 #[test]
+fn a_cpu_without_any_temperature_is_noticed_after_a_while() {
+    let mut monitor = monitor();
+    monitor.link = Link::Connected { elevated: true };
+    (0..BLANK - 1).for_each(|_| sample(&mut monitor, &[(TCTL, 0.0), (NVME, 40.0)]));
+    assert!(!monitor.cpu_stays_blank(), "it can take a moment");
+    sample(&mut monitor, &[(NVME, 40.0)]);
+    assert!(monitor.cpu_stays_blank());
+
+    monitor.pawnio = PawnIo::Missing;
+    assert!(!monitor.cpu_stays_blank(), "that says enough");
+    monitor.pawnio = PawnIo::Installed;
+    monitor.link = Link::Connected { elevated: false };
+    assert!(!monitor.cpu_stays_blank(), "so does that");
+    monitor.link = Link::Connected { elevated: true };
+    sample(&mut monitor, &[(CCD1, 40.0)]);
+    assert!(!monitor.cpu_stays_blank());
+}
+
+#[test]
 fn closeness_puts_every_warning_in_the_same_place() {
     for limit in [Limit::new(84.0, 89.0), Limit::typical(50.0, 60.0), ten_below(100.0)] {
         assert_eq!((limit.closeness(20.0), limit.closeness(limit.warn), limit.closeness(limit.max)), (0.0, Limit::WARNING, 1.0));

@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{Error, PCWSTR, w};
 
 use crate::autostart;
-use crate::driver::{self, GraphicsDriver};
+use crate::driver::{self, GraphicsDriver, PawnIo};
 use crate::launcher;
 use crate::logfile;
 use crate::model::{Link, Monitor};
@@ -62,11 +62,26 @@ pub enum Command {
     SetAutostart(bool),
     /// Show where to get the driver.
     OpenDriverPage,
+    /// Show what to do about missing CPU temperatures.
+    OpenHelp,
+    /// Show where to report a problem.
+    OpenReportPage,
     /// Show what changed in the running version.
     OpenReleaseNotes,
     CheckForUpdate,
     InstallUpdate,
     SetAutomaticUpdates(bool),
+}
+
+/// How far to go for administrator rights, which most temperatures need.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Elevation {
+    /// Do without.
+    None,
+    /// Take them if that needs no prompt, for someone who does not want to be asked.
+    Quiet,
+    /// Ask for them if need be.
+    Ask,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,7 +98,11 @@ enum Ended {
     /// The user declined the UAC prompt.
     Declined,
     /// The user asked for a fresh connection.
-    Restart,
+    Reconnect,
+    /// PawnIO arrived, which the helper only looks for when it starts.
+    DriverInstalled,
+    /// The helper goes on asking the graphics driver that is gone.
+    GraphicsUpdated,
     /// The scheduled task did not produce a helper.
     TaskFailed,
     Failed(String),
@@ -92,11 +111,12 @@ enum Ended {
 }
 
 /// How to start the helper, or `None` if that would take a prompt nobody asked for.
-fn choose(elevate: bool, try_task: bool, restarts: u32, task_ready: impl FnOnce() -> bool) -> Option<Launch> {
-    match elevate {
-        false => Some(Launch::Plain),
-        true if try_task && task_ready() => Some(Launch::Task),
-        true => (restarts == 0).then_some(Launch::Elevated),
+fn choose(elevation: Elevation, try_task: bool, restarts: u32, task_ready: impl FnOnce() -> bool) -> Option<Launch> {
+    match elevation {
+        Elevation::None => Some(Launch::Plain),
+        _ if try_task && task_ready() => Some(Launch::Task),
+        Elevation::Quiet => Some(Launch::Plain),
+        Elevation::Ask => (restarts == 0).then_some(Launch::Elevated),
     }
 }
 
@@ -126,6 +146,8 @@ impl Shared {
         match command {
             Command::Connect => {}
             Command::OpenDriverPage => window::open_url(driver::DOWNLOAD_PAGE),
+            Command::OpenHelp => window::open_url(update::HELP_PAGE),
+            Command::OpenReportPage => window::open_url(update::REPORT_PAGE),
             Command::OpenReleaseNotes => window::open_url(&update::release_notes_url()),
             Command::CheckForUpdate => drop(self.updates.send(update::Request::Check)),
             Command::InstallUpdate => drop(self.updates.send(update::Request::Install)),
@@ -140,7 +162,7 @@ impl Shared {
 }
 
 /// Starts the background thread that keeps the helper running.
-pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, check_updates: bool) -> Sender<Command> {
+pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevation: Elevation, check_updates: bool) -> Sender<Command> {
     let (commands, inbox) = channel();
     let updates = update::start(monitor.clone(), ctx.clone(), check_updates);
     let shared = Shared { monitor, ctx, updates };
@@ -150,19 +172,21 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
         shared.update(|monitor| monitor.autostart = enabled);
 
         let mut graphics = GraphicsDriver::new();
-        let mut elevate = elevate;
+        let mut elevation = elevation;
         let mut try_task = true;
         // Starts in a row that nobody asked for. None of these may raise a prompt.
         let mut restarts = 0;
         loop {
-            let missing = !driver::is_installed();
-            shared.update(|monitor| monitor.driver_missing = missing);
-            if missing {
-                logfile::write("PawnIO driver is not installed");
+            let pawnio = PawnIo::find();
+            shared.update(|monitor| monitor.pawnio = pawnio);
+            match pawnio {
+                PawnIo::Missing => logfile::write("PawnIO driver is not installed"),
+                PawnIo::Outdated => logfile::write("PawnIO driver is out of date"),
+                PawnIo::Installed => {}
             }
 
             let task_ready = || helper_path().is_some_and(|helper| autostart::task_ready(&helper));
-            let launch = choose(elevate, try_task, restarts, task_ready);
+            let launch = choose(elevation, try_task, restarts, task_ready);
             let started = Instant::now();
             let ended = match launch {
                 Some(launch) => session(&shared, &inbox, launch, &mut graphics),
@@ -171,17 +195,26 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
 
             let reason = match ended {
                 Ended::Closing => return,
-                Ended::Restart => {
-                    (elevate, try_task, restarts) = (true, true, 0);
+                Ended::Reconnect => {
+                    (elevation, try_task, restarts) = (Elevation::Ask, true, 0);
+                    continue;
+                }
+                Ended::DriverInstalled => {
+                    (try_task, restarts) = (true, 0);
+                    continue;
+                }
+                Ended::GraphicsUpdated => {
+                    logfile::write("The graphics driver was updated, starting a fresh helper");
+                    restarts = restarts.max(1);
                     continue;
                 }
                 Ended::Declined => {
                     logfile::write("Permission prompt declined, continuing with limited sensors");
-                    elevate = false;
+                    elevation = Elevation::None;
                     continue;
                 }
                 Ended::TaskFailed if restarts == 0 => {
-                    logfile::write("The scheduled task did not start the helper, falling back to a prompt");
+                    logfile::write("The scheduled task did not start the helper, trying without it");
                     try_task = false;
                     continue;
                 }
@@ -199,7 +232,7 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
             loop {
                 match inbox.recv_timeout(delay) {
                     Ok(Command::Connect) => {
-                        (elevate, try_task, restarts) = (true, true, 0);
+                        (elevation, try_task, restarts) = (Elevation::Ask, true, 0);
                         break;
                     }
                     Ok(command) => shared.handle(command),
@@ -413,6 +446,7 @@ fn read_stream(
     let mut chunk = vec![0u8; 64 * 1024];
     let mut line = Vec::with_capacity(64 * 1024);
     let mut next_driver_check = Instant::now();
+    let mut driver_seen = false;
     // While the PC sleeps the clock runs on, but waiting does not. Readings go by the clock,
     // because they get old either way. The helper goes by the waiting, because it sleeps too.
     let mut last_data = Instant::now();
@@ -449,7 +483,7 @@ fn read_stream(
                 }
                 Ok(Command::Connect) => {
                     stop_reading(overlapped);
-                    return Ended::Restart;
+                    return Ended::Reconnect;
                 }
                 Ok(command) => shared.handle(command),
             }
@@ -458,13 +492,16 @@ fn read_stream(
             // while the widget is open needs a fresh helper.
             if Instant::now() >= next_driver_check {
                 next_driver_check = Instant::now() + DRIVER_CHECK_INTERVAL;
-                if shared.monitor.lock().unwrap().driver_missing && driver::is_installed() {
-                    stop_reading(overlapped);
-                    return Ended::Restart;
+                if shared.monitor.lock().unwrap().lacks_driver() && PawnIo::find() == PawnIo::Installed {
+                    // At the first look its setup may still be busy.
+                    if std::mem::replace(&mut driver_seen, true) {
+                        stop_reading(overlapped);
+                        return Ended::DriverInstalled;
+                    }
                 }
                 if graphics.was_replaced() {
                     stop_reading(overlapped);
-                    return Ended::Failed("The graphics driver was updated".into());
+                    return Ended::GraphicsUpdated;
                 }
             }
 
@@ -522,13 +559,21 @@ mod tests {
         for try_task in [true, false] {
             for task_ready in [true, false] {
                 for restarts in 1..=MAX_RESTARTS {
-                    assert_ne!(choose(true, try_task, restarts, || task_ready), Some(Launch::Elevated));
+                    assert_ne!(choose(Elevation::Ask, try_task, restarts, || task_ready), Some(Launch::Elevated));
                 }
             }
         }
-        assert_eq!(choose(true, true, 1, || true), Some(Launch::Task));
-        assert_eq!(choose(true, true, 0, || false), Some(Launch::Elevated), "the user is there to answer");
-        assert_eq!(choose(false, true, 1, || true), Some(Launch::Plain), "a declined prompt stays declined");
+        assert_eq!(choose(Elevation::Ask, true, 1, || true), Some(Launch::Task));
+        assert_eq!(choose(Elevation::Ask, true, 0, || false), Some(Launch::Elevated), "the user is there to answer");
+        assert_eq!(choose(Elevation::None, true, 1, || true), Some(Launch::Plain), "a declined prompt stays declined");
+    }
+
+    #[test]
+    fn someone_who_does_not_want_a_prompt_gets_what_there_is_without() {
+        assert_eq!(choose(Elevation::Quiet, true, 0, || true), Some(Launch::Task));
+        assert_eq!(choose(Elevation::Quiet, true, 0, || false), Some(Launch::Plain));
+        assert_eq!(choose(Elevation::Quiet, false, 0, || true), Some(Launch::Plain), "the task did not work");
+        assert_eq!(choose(Elevation::Quiet, true, 2, || false), Some(Launch::Plain), "and it recovers by itself");
     }
 
     #[test]

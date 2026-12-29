@@ -40,7 +40,9 @@ function Show-Log([string]$kind, [string]$result) {
 try {
     # The machine has no graphics card, so the app gets an OpenGL that does without.
     gh release download 26.2.4 -R pal1000/mesa-dist-win -p 'mesa3d-*-release-msvc.7z' -O mesa.7z
-    Write-Host "::notice title=Mesa::$((Get-FileHash mesa.7z).Hash)"
+    if ((Get-FileHash mesa.7z).Hash -ne '351FC8C8B695878FFB3EAA044B3EAD08672A48B1A045E3C3E3975811DF0F6695') {
+        throw 'Mesa is not the file it was'
+    }
     7z e mesa.7z "-o$app" x64\opengl32.dll x64\libgallium_wgl.dll | Out-Null
     $env:GALLIUM_DRIVER = 'llvmpipe'
 
@@ -65,8 +67,9 @@ try {
     [void][Windows.Native]::NtSuspendProcess($helper.Handle)
     Wait-Log 'stopped responding' 180
     Wait-Log 'admin=true' 60
-    if (-not $helper.HasExited) { throw 'The helper that hung is still there' }
-    Show-Log notice 'The readings arrive, also after a crash and after a hang.'
+    # The scheduler gives the old one a second to end by itself.
+    Wait-Until { $helper.HasExited } 'The helper that hung is still there'
+    Show-Log notice "The readings arrive, also after a crash and after a hang. The helper that hung ended at $($helper.ExitTime)."
 
     Get-Process thermal-eye | Where-Object MainWindowHandle | ForEach-Object { [void]$_.CloseMainWindow() }
     Wait-Until { -not (Get-Process thermal-eye*) } 'Something still runs after closing the app'
@@ -78,6 +81,9 @@ try {
     $startup = Get-Item HKCU:\Software\Microsoft\Windows\CurrentVersion\Run
     if ($startup.GetValue('Thermal Eye')) { throw 'The startup entry is still there after uninstalling' }
 } catch {
-    Show-Log error $_
+    $problem = @($_)
+    $running = Get-CimInstance Win32_Process -Filter "Name LIKE 'thermal-eye%'" |
+        ForEach-Object { "Still running: $($_.ProcessId), from $($_.ParentProcessId), since $($_.CreationDate): $($_.CommandLine)" }
+    Show-Log error ($problem + $running -join "`n")
     exit 1
 }

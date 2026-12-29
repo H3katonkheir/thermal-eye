@@ -327,6 +327,20 @@ fn a_window_in_a_corner_makes_room_to_grow_and_goes_back() {
 }
 
 #[test]
+fn a_window_that_made_room_still_goes_back_after_a_restart() {
+    let mut widget = Harness::new(Config::default());
+    let corner = pos2(1000.0 - WIDTH, 760.0 - INITIAL_HEIGHT);
+    widget.app.place = placed(&widget, corner.x, corner.y);
+    widget.click_icon(icon::GRAPH);
+    let moved = pos2(corner.x, 760.0 - widget.height());
+
+    let mut widget = Harness::new(widget.app.config.clone());
+    widget.app.place = placed(&widget, moved.x, moved.y);
+    widget.click_icon(icon::GRAPH);
+    assert!(widget.commands.contains(&ViewportCommand::OuterPosition(corner)));
+}
+
+#[test]
 fn a_window_moved_since_it_grew_stays_where_it_is() {
     let mut widget = Harness::new(Config::default());
     widget.app.place = placed(&widget, 400.0, 760.0 - INITIAL_HEIGHT);
@@ -720,11 +734,15 @@ fn hovering_text_that_fits_adds_nothing() {
 fn a_shortened_sensor_name_also_shows_in_full() {
     const LONG: &str = "A drive with a really very long model name";
     let mut widget = Harness::new(Config { expanded: keys(&["storage"]), ..Config::default() });
-    widget.after(|monitor| monitor.components[3].rows[0].label = LONG.into());
-    let short = widget.drawn.iter().find(|(text, _)| text.starts_with("A drive")).unwrap().clone();
-    assert!(short.0.ends_with('…'));
-    widget.hover(short.1.center());
-    assert!(widget.shows(LONG));
+    // Two drives of the same model.
+    widget.after(|monitor| [0, 2].iter().for_each(|&row| monitor.components[3].rows[row].label = LONG.into()));
+    let short: Vec<_> = widget.drawn.iter().filter(|(text, _)| text.starts_with("A drive")).cloned().collect();
+    assert_eq!(short.len(), 2);
+    for (text, rect) in short {
+        assert!(text.ends_with('…'));
+        widget.hover(rect.center());
+        assert!(widget.shows(LONG));
+    }
 }
 
 #[test]
@@ -957,10 +975,25 @@ fn limits_are_only_drawn_once_a_component_comes_near() {
 }
 
 #[test]
-fn a_reading_past_a_hundred_degrees_stays_on_the_scale() {
+fn the_scale_makes_room_for_a_reading_and_its_limit() {
     let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
     widget.after(|monitor| monitor.ingest(&sample(107.0)));
     assert!(widget.shows("120°"));
+
+    // 102° and its limit of 105° are 216 and 221 in Fahrenheit, on either side of the usual scale's end.
+    let mut widget = Harness::new(Config { graph_open: true, fahrenheit: true, ..Config::default() });
+    widget.after(|monitor| monitor.ingest(&sample_with(45.0, &[("/gpu-amd/5/temperature/7", 102.0)])));
+    assert!(widget.shows("GPU limit about 221°") && widget.shows("260°"));
+}
+
+#[test]
+fn a_graphics_cards_sensors_say_so_on_the_graph() {
+    let graphed = keys(&["t:/gpu-amd/5/temperature/0", "t:/amdcpu/0/temperature/3"]);
+    let mut widget = Harness::new(Config { graph_open: true, graphed, ..Config::default() });
+    let names = |widget: &Harness| widget.lines().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert_eq!(names(&widget), ["CCD1", "CCD1", "GPU Core"]);
+    widget.after(|monitor| monitor.components[1].title = "GPU 1".into());
+    assert_eq!(names(&widget)[2], "GPU 1 Core");
 }
 
 #[test]
@@ -1163,6 +1196,13 @@ fn settings_that_need_the_tray_icon_say_so_without_it() {
     assert!(widget.shows("Exit from the tray icon's menu") && widget.shows("Open it from the tray icon instead"));
     widget.click_text("Temperature in tray");
     assert_eq!(widget.all("Needs the temperature in tray").len(), 2);
+}
+
+#[test]
+fn only_new_installs_are_told_about_the_tray() {
+    assert!(!Config::default().tray_explained);
+    let old: Config = serde_json::from_str(r#"{"seen_version":"0.3.4"}"#).unwrap();
+    assert!(old.tray_explained);
 }
 
 #[test]

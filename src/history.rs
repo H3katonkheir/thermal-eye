@@ -8,6 +8,8 @@ pub type SeriesId = usize;
 const FINE_SAMPLES: usize = 3600;
 const COARSE_SAMPLES: usize = 1440;
 const COARSE_SECONDS: u32 = 60;
+/// Samples that a reading has to last for.
+const SETTLE_SAMPLES: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -53,6 +55,8 @@ impl Accumulator {
 pub struct Series {
     fine: VecDeque<f32>,
     coarse: VecDeque<Bucket>,
+    /// The newest samples once more, which clearing the history leaves alone.
+    recent: VecDeque<f32>,
     open_bucket: Accumulator,
     open_samples: u32,
     /// Samples and buckets ever received, including ones since dropped.
@@ -67,6 +71,10 @@ impl Series {
         }
         self.fine.push_back(value);
         self.fine_total += 1;
+        if self.recent.len() == 2 * SETTLE_SAMPLES - 1 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(value);
 
         self.open_bucket.add(value, value, value);
         self.open_samples += 1;
@@ -89,11 +97,11 @@ impl Series {
         self.fine.back().copied().filter(|v| !v.is_nan())
     }
 
-    /// The highest that the average of `count` samples came to over the last `count`
-    /// samples. It takes that long to follow a jump, and as long to forget it.
-    pub fn sustained(&self, count: usize) -> Option<f32> {
-        let recent: Vec<f32> = self.fine.iter().rev().take(2 * count - 1).copied().collect();
-        let averages = recent.windows(count).map(|window| window.iter().sum::<f32>() / count as f32);
+    /// The highest that the average of ten samples came to over the last ten seconds.
+    /// It takes that long to follow a jump, and as long to forget it.
+    pub fn sustained(&self) -> Option<f32> {
+        let recent: Vec<f32> = self.recent.iter().copied().collect();
+        let averages = recent.windows(SETTLE_SAMPLES).map(|window| window.iter().sum::<f32>() / SETTLE_SAMPLES as f32);
         averages.filter(|average| !average.is_nan()).max_by(f32::total_cmp)
     }
 
@@ -213,9 +221,11 @@ impl History {
     /// out. Returns the history as it was, in case that was a mistake.
     pub fn clear(&mut self) -> Vec<Series> {
         let start_over = |series: &mut Series| {
-            let old = std::mem::take(series);
-            old.fine.back().into_iter().for_each(|&newest| series.push(newest));
-            old
+            let mut fresh = Series { recent: series.recent.clone(), ..Series::default() };
+            if let Some(newest) = fresh.recent.pop_back() {
+                fresh.push(newest);
+            }
+            std::mem::replace(series, fresh)
         };
         self.series.iter_mut().map(start_over).collect()
     }

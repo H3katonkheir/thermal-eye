@@ -175,6 +175,16 @@ fn a_warning_waits_for_the_heat_to_last_and_ends_once_it_is_over() {
 }
 
 #[test]
+fn clearing_the_history_does_not_call_off_a_warning() {
+    let mut monitor = monitor();
+    (0..10).for_each(|_| sample(&mut monitor, &[(TCTL, 90.0)]));
+    let cleared = monitor.history.clear();
+    assert!(trouble(&monitor, "cpu").is_some());
+    monitor.history.restore(cleared);
+    assert!(trouble(&monitor, "cpu").is_some());
+}
+
+#[test]
 fn nothing_is_current_while_the_helper_is_not_connected() {
     let mut monitor = monitor();
     (0..10).for_each(|_| sample(&mut monitor, &[(TCTL, 90.0)]));

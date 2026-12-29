@@ -65,6 +65,8 @@ pub struct Config {
     /// Keep the open widget off the taskbar, leaving the tray icon as its button.
     pub hide_taskbar_button: bool,
     /// The first time the widget went to the tray, a notification said where to find it.
+    /// Settings from before there was one belong to someone who knows by now.
+    #[serde(default = "known")]
     pub tray_explained: bool,
     /// Open minimised at launch, as the Minimise button would.
     pub start_minimized: bool,
@@ -73,6 +75,12 @@ pub struct Config {
     /// The version last run, so the first run after an update can say so.
     pub seen_version: Option<String>,
     pub position: Option<[f32; 2]>,
+    /// Where the user left the window, and where it went from there to fit its screen.
+    pub moved: Option<[[f32; 2]; 2]>,
+}
+
+fn known() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -97,6 +105,7 @@ impl Default for Config {
             check_updates: true,
             seen_version: None,
             position: None,
+            moved: None,
         }
     }
 }

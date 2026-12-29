@@ -64,15 +64,16 @@ pub fn report(monitor: &Monitor) -> String {
     let _ = writeln!(text, "Start with Windows: {}", if monitor.autostart { "on" } else { "off" });
     let _ = writeln!(text, "Update status: {:?}", monitor.update);
 
-    let _ = writeln!(text, "\nSensors now:");
+    // Without the helper, which is when a report is most likely, the last readings still help.
+    let _ = writeln!(text, "\n{}:", if monitor.is_connected() { "Sensors now" } else { "Last readings" });
     for hardware in &monitor.hardware {
         let _ = writeln!(text, "[{}] {}", hardware.kind, hardware.name);
         for sensor in &hardware.sensors {
-            let value = monitor.latest(sensor.series).map_or("no reading".to_owned(), |v| format!("{v:.2}"));
+            let history = monitor.history.series(sensor.series);
+            let value = history.latest().map_or("no reading".to_owned(), |v| format!("{v:.2}"));
             let _ = write!(text, "  {:<12} {:<34} {value}", sensor.kind, sensor.name);
             // Most limits are what is usual. Whether they suit this PC shows in how often it passes them.
             if let Some(limit) = monitor.limit(sensor.series) {
-                let history = monitor.history.series(sensor.series);
                 let source = if limit.typical { "typical" } else { "known" };
                 let highest = history.stats(DAY).high.map_or("-".to_owned(), |v| format!("{v:.0}"));
                 let past = history.seconds_from(limit.warn);
@@ -127,6 +128,18 @@ mod tests {
         let line = report.lines().find(|line| line.contains("Core (Tctl/Tdie)")).unwrap();
         assert!(line.ends_with("91.00   warning 85, limit 95 (known), 24h max 91, 2 s past warning in 1h"), "{line}");
         assert!(report.contains("(typical)"));
+    }
+
+    #[test]
+    fn the_report_keeps_the_last_readings_once_the_helper_has_stopped() {
+        let mut monitor = monitor();
+        let tctl = monitor.components[0].high;
+        monitor.history.set(monitor.components[0].probes[0].temp, 48.0);
+        monitor.history.commit();
+        monitor.link = Link::Lost("The sensor helper stopped".into());
+        assert_eq!(monitor.latest(tctl), None);
+        let report = report(&monitor);
+        assert!(report.contains("48.00") && report.contains("Last readings") && !report.contains("Sensors now"));
     }
 
     #[test]

@@ -216,8 +216,6 @@ pub struct ThermalEye {
     requested_size: Vec2,
     /// Where the window is. Absent in tests, unless they say.
     place: Option<Place>,
-    /// Where the user left the window, and where it went from there to fit its screen.
-    moved: Option<(Pos2, Pos2)>,
     /// Just updated, and the user has not dismissed the notice yet.
     just_updated: bool,
     copied_at: Option<Instant>,
@@ -254,7 +252,6 @@ impl ThermalEye {
             settings_open: false,
             requested_size: Vec2::ZERO,
             place: None,
-            moved: None,
             just_updated,
             copied_at: None,
             cleared: None,
@@ -451,7 +448,8 @@ impl ThermalEye {
                 lines.push(component.usage.filter(|_| metrics.usage).map(|id| of(Measure::Usage, id)));
             }
             for part in component.parts().filter(|part| self.is_graphed(part.key)) {
-                let of = |measure: Measure, id: usize| line(part.key, part.label, self.series_color(part.key), measure, id);
+                let name = component.name_of(&part);
+                let of = |measure: Measure, id: usize| line(part.key, &name, self.series_color(part.key), measure, id);
                 lines.push(part.temp.zip(single).map(|(id, measure)| of(measure, id)));
                 lines.push(part.usage.filter(|_| metrics.usage).map(|id| of(Measure::Usage, id)));
             }
@@ -467,10 +465,10 @@ impl ThermalEye {
             if self.is_graphed(&component.key) {
                 // Its line is as high as whichever sensor is hottest.
                 let hottest = component.probes.iter().filter_map(|probe| peak(probe.temp)).max_by(|a, b| a.0.total_cmp(&b.0));
-                peaks.extend(hottest.map(|peak| (component.title.as_str(), peak)));
+                peaks.extend(hottest.map(|peak| (component.title.clone(), peak)));
             }
             let parts = component.parts().filter(|part| self.is_graphed(part.key));
-            peaks.extend(parts.filter_map(|part| Some((part.label, peak(part.temp?)?))));
+            peaks.extend(parts.filter_map(|part| Some((component.name_of(&part), peak(part.temp?)?))));
         }
 
         let fahrenheit = self.config.fahrenheit;
@@ -559,11 +557,12 @@ impl ThermalEye {
         let Some(Place { window, screen }) = self.place else { return };
         let scale = ctx.pixels_per_point();
         let near = |a: Pos2, b: Pos2| a.distance(b) < 2.0;
-        let home = self.moved.filter(|(_, there)| near(*there, window.min)).map_or(window.min, |(home, _)| home);
+        let moved = self.config.moved.map(|places| places.map(Pos2::from));
+        let home = moved.filter(|[_, there]| near(*there, window.min)).map_or(window.min, |[home, _]| home);
         // One left hanging over an edge is there on purpose.
         let within = screen.expand(1.0).contains_rect(window);
         let target = if within { home.min(screen.max - size * scale).max(screen.min).round() } else { window.min };
-        self.moved = (!near(target, home)).then_some((home, target));
+        self.config.moved = (!near(target, home)).then(|| [home.into(), target.into()]);
         if !near(target, window.min) {
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target / scale));
         }

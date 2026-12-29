@@ -16,8 +16,6 @@ const DISTANCE: &str = " Distance to TjMax";
 /// Where RAM starts to need attention. Modules leave their own warning at the 55° that
 /// the sensors come with, which a game can reach with nothing wrong.
 const RAM_WARNING: f32 = 65.0;
-/// Seconds over which a sensor has to average past its warning to be warned about.
-const SETTLE_SAMPLES: usize = 10;
 /// How far a sensor has to drop below its warning for that to be over at once, in °C.
 const COOLED_BY: f32 = 3.0;
 
@@ -202,6 +200,12 @@ pub struct Component {
 impl Component {
     pub fn has_details(&self) -> bool {
         !self.rows.is_empty() || !self.dies.is_empty() || !self.extras.is_empty()
+    }
+
+    /// What to call one of its parts away from its row. Those of a graphics card have
+    /// plain names, such as "Core", which could be of anything.
+    pub fn name_of(&self, part: &Part) -> String {
+        if self.kind == Kind::Gpu { format!("{} {}", self.title, part.label) } else { part.label.to_owned() }
     }
 
     /// Everything in it that can go on the graph by itself.
@@ -432,13 +436,13 @@ impl Monitor {
         probes.filter_map(read).max_by(|a, b| a.closeness().total_cmp(&b.closeness()))
     }
 
-    /// The sensor to warn about, if any. It has to stay past its warning, because a
-    /// healthy processor jumps by ten degrees whenever it boosts.
+    /// The sensor to warn about, if any. It has to average past its warning for ten
+    /// seconds, because a healthy processor jumps by ten degrees whenever it boosts.
     pub fn trouble<'m>(&self, component: &'m Component) -> Option<Closest<'m>> {
         let settled = |id: SeriesId| {
             let warn = self.limit(id)?.warn;
             let still = self.latest(id)? >= warn - COOLED_BY;
-            self.history.series(id).sustained(SETTLE_SAMPLES).filter(|&settled| still && settled >= warn)
+            self.history.series(id).sustained().filter(|&settled| still && settled >= warn)
         };
         let closest = self.closest(component, settled)?;
         Some(Closest { celsius: self.latest(closest.probe.temp)?, ..closest })

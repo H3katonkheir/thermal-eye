@@ -128,7 +128,7 @@ impl Lane {
 }
 
 /// The bounds of the temperature axis, and the step between its rules. They stay the
-/// same, so that height always means heat, unless a reading falls outside.
+/// same, so that height always means heat, unless a reading or its limit is outside.
 fn axis(fahrenheit: bool, least: f32, most: f32) -> (f32, f32, f32) {
     let (low, high, step) = if fahrenheit { (60.0, 220.0, 40.0) } else { (20.0, 100.0, 20.0) };
     let steps = |beyond: f32| (beyond / step).ceil().max(0.0);
@@ -228,7 +228,8 @@ fn lanes(area: Rect, plot: &Plot) -> [Option<Lane>; 2] {
     } else {
         (area, area)
     };
-    let values = of(false).flat_map(|line| line.points.iter().copied()).filter(|value| !value.is_nan());
+    let readings = of(false).flat_map(|line| line.points.iter().copied()).filter(|value| !value.is_nan());
+    let values = readings.chain(plot.thresholds.iter().map(|threshold| threshold.value));
     let (least, most) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), v| (low.min(v), high.max(v)));
     let (low, high, step) = axis(plot.fahrenheit, least, most);
     [
@@ -247,14 +248,14 @@ fn draw_line(painter: &Painter, lane: &Lane, line: &Line, color: Color32) {
     }
 }
 
-/// Dashed lines at the thresholds in view, drawn before the readings, which matter more.
+/// Dashed lines at the thresholds, drawn before the readings, which matter more.
 /// Each has its name above it or else below, as far left as that is clear of the readings.
 fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) {
     let readings = plot.lines.iter().filter(|line| line.measure != Measure::Usage).flat_map(|line| lane.runs(&line.points));
     let readings: Vec<Rect> =
         readings.flat_map(|run| run.windows(2).map(|ends| Rect::from_two_pos(ends[0], ends[1])).collect::<Vec<_>>()).collect();
     let mut named: Vec<Rect> = Vec::new();
-    for threshold in plot.thresholds.iter().filter(|threshold| (lane.low..=lane.high).contains(&threshold.value)) {
+    for threshold in &plot.thresholds {
         let y = lane.y(threshold.value);
         let ends = [pos2(lane.rect.left(), y), pos2(lane.rect.right(), y)];
         painter.extend(Shape::dashed_line(&ends, Stroke::new(1.0, threshold.color.gamma_multiply(0.75)), 4.0, 4.0));

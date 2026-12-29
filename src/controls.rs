@@ -73,7 +73,8 @@ pub fn fitted(ui: &Ui, pos: Pos2, text: &str, font: FontId, color: Color32, max_
     let shown = fit_text(ui, text, &font, max_width);
     let rect = write(ui.painter(), pos, Align::Min, &shown, font, color);
     if shown != text {
-        explain(ui, rect, text, text);
+        // Two drives can have the same name, but not in the same place.
+        explain(ui, rect, (text, rect.top().to_bits()), text);
     }
     rect
 }

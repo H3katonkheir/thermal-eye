@@ -18,9 +18,9 @@
 - When the sensor helper stops, current readings turn into dashes instead of
   keeping their last value. Max, Min and the graph stay.
 - The graph gives temperatures and usage a scale each, so usage lines are no
-  longer dashed. Temperatures run from 20° to 100°, or further when a reading
-  does, lines are named where they end, and a part's limit appears once the part
-  comes near it.
+  longer dashed. Temperatures run from 20° to 100°, or further when they have to,
+  lines are named where they end, and a part's limit appears once the part comes
+  near it.
 - Graph colours stay apart for colour-blind eyes, and taking a row off the graph
   no longer changes the colours of the others. **Hot** and **Avg** now apply to
   single sensors too.
@@ -31,7 +31,8 @@
   the current readings, and offers **Undo** for ten seconds.
 - Settings are grouped, with switches that work from anywhere on their row.
 - A window in a corner of the screen makes room to grow, and goes back after.
-- The first time the window goes to the tray, a notification says where it is.
+- On a new install, a notification says where the window is the first time it goes
+  to the tray.
 - Everything works from the keyboard and with screen readers such as Narrator.
 - Small text is easier to read, and small buttons are easier to hit.
 - **Copy details** includes the limit of each sensor and how often it was passed.

@@ -1007,6 +1007,15 @@ fn the_scale_makes_room_for_a_reading_and_its_limit() {
 }
 
 #[test]
+fn temperatures_and_usage_each_name_their_lines() {
+    let widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    for name in ["CPU", "GPU"] {
+        let ends = widget.all(name).into_iter().filter(|rect| rect.left() > widget.plot().center().x);
+        assert_eq!(ends.count(), 2, "{name}");
+    }
+}
+
+#[test]
 fn a_graphics_cards_sensors_say_so_on_the_graph() {
     let graphed = keys(&["t:/gpu-amd/5/temperature/0", "t:/amdcpu/0/temperature/3"]);
     let mut widget = Harness::new(Config { graph_open: true, graphed, ..Config::default() });

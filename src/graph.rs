@@ -296,7 +296,6 @@ fn draw_outlined(painter: &Painter, place: Pos2, text: &Arc<Galley>) {
 
 /// Names each row's line at its newest point, so the graph needs no key.
 fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot) {
-    let mut named: Vec<&str> = Vec::new();
     for (lane, usage) in [(&lanes[0], false), (&lanes[1], true)] {
         let Some(lane) = lane else { continue };
         let mut ends: Vec<(f32, &Line)> = Vec::new();
@@ -304,8 +303,7 @@ fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot)
         for measure in [Measure::Hot, Measure::Avg, Measure::Usage] {
             for line in plot.lines.iter().filter(|line| line.measure == measure && (measure == Measure::Usage) == usage) {
                 let Some(&last) = line.points.last().filter(|value| !value.is_nan()) else { continue };
-                if !named.contains(&line.key.as_str()) {
-                    named.push(&line.key);
+                if !ends.iter().any(|(_, named)| named.key == line.key) {
                     ends.push((lane.y(last), line));
                 }
             }

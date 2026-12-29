@@ -39,30 +39,27 @@ static class Helper
         if (Arg("--pipe") is not { } pipeName) return 2;
         int interval = int.TryParse(Arg("--interval"), out var ms) ? Math.Clamp(ms, 250, 10000) : 1000;
 
+        // Anonymous: whoever owns the pipe must not be able to borrow this
+        // process's elevated identity.
+        using var pipe = new NamedPipeClientStream(
+            ".", pipeName, PipeDirection.Out, PipeOptions.None, TokenImpersonationLevel.Anonymous);
+        try { pipe.Connect(15000); }
+        catch (Exception e) when (e is TimeoutException or IOException) { return 3; }
         try
         {
-            // Anonymous: whoever owns the pipe must not be able to borrow this
-            // process's elevated identity.
-            using var pipe = new NamedPipeClientStream(
-                ".", pipeName, PipeDirection.Out, PipeOptions.None, TokenImpersonationLevel.Anonymous);
-            pipe.Connect(15000);
-            try
-            {
-                var computer = Open();
-                try { Stream(pipe, computer, interval); }
-                finally { computer.Close(); }
-            }
-            catch (Exception e) when (e is not IOException)
-            {
-                // This process is elevated, so it reports through the pipe and leaves
-                // writing files to the UI. See src/logfile.rs.
-                Report(pipe, $"{e.GetType().Name}: {e.Message}");
-                return 1;
-            }
-            return 0;
+            var computer = Open();
+            try { Stream(pipe, computer, interval); }
+            finally { computer.Close(); }
         }
-        catch (IOException) { return 0; }     // UI closed the pipe.
-        catch (TimeoutException) { return 3; }
+        catch (Exception e) when (pipe.IsConnected)
+        {
+            // This process is elevated, so it reports through the pipe and leaves
+            // writing files to the UI. See src/logfile.rs.
+            Report(pipe, $"{e.GetType().Name}: {e.Message}");
+            return 1;
+        }
+        catch (Exception) { }                 // UI closed the pipe.
+        return 0;
     }
 
     static void Report(Stream pipe, string message)
@@ -82,21 +79,38 @@ static class Helper
 
     static Computer Open()
     {
-        var computer = new Computer
-        {
-            IsCpuEnabled = true, IsGpuEnabled = true, IsMemoryEnabled = true,
-            IsMotherboardEnabled = true, IsStorageEnabled = true,
-        };
+        var computer = new Computer();
         computer.Open();
+        // One kind at a time, so that hardware the library trips over costs only its own
+        // kind. This is the library's own order: Intel graphics are found through the CPU.
+        Enable("motherboard", () => computer.IsMotherboardEnabled = true);
+        Enable("CPU", () => computer.IsCpuEnabled = true);
+        Enable("memory", () => computer.IsMemoryEnabled = true);
+        Enable("graphics", () => computer.IsGpuEnabled = true);
+        Enable("drive", () => computer.IsStorageEnabled = true);
         // Drive activity is a delta from the previous read; the first read compares
         // against zero and reports every drive 100% busy, so take it and throw it away.
         foreach (var h in computer.Hardware) Update(h);
         return computer;
     }
 
-    // A device whose Update() throws loses only its own readings, not the whole stream.
-    static readonly HashSet<IHardware> Failed = [];
+    static readonly HashSet<string> Reported = [];
     static readonly Queue<string> Problems = new();
+
+    // Once for each device or kind: one that fails on and off would fill the log.
+    static void AddProblem(string subject, string what, Exception e)
+    {
+        if (Reported.Add(subject)) Problems.Enqueue($"{what}: {e.GetType().Name}: {e.Message}");
+    }
+
+    static void Enable(string kind, Action enable)
+    {
+        try { enable(); }
+        catch (Exception e) { AddProblem(kind, $"No {kind} sensors, looking for them failed", e); }
+    }
+
+    // A device that cannot be read loses only its own readings, not the whole stream.
+    static readonly HashSet<IHardware> Failed = [];
 
     static void Update(IHardware hardware)
     {
@@ -107,7 +121,8 @@ static class Helper
         }
         catch (Exception e)
         {
-            if (Failed.Add(hardware)) Problems.Enqueue($"{hardware.Name} could not be read: {e.GetType().Name}: {e.Message}");
+            Failed.Add(hardware);
+            AddProblem(hardware.Identifier.ToString(), $"{hardware.Name} could not be read", e);
         }
         foreach (var sub in hardware.SubHardware) Update(sub);
     }
@@ -119,7 +134,7 @@ static class Helper
     {
         bool admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
         var buffer = new MemoryStream(32 * 1024);
-        string signature = "";
+        string? signature = null;
         List<ISensor> sensors = [];
         var clock = System.Diagnostics.Stopwatch.StartNew();
         long next = 0;
@@ -140,6 +155,8 @@ static class Helper
                 {
                     signature = currentSignature;
                     sensors = current;
+                    // The library keeps a day of values for graphs of its own, some 80 MB.
+                    foreach (var s in hardware.SelectMany(h => h.Sensors)) s.ValuesTimeWindow = TimeSpan.Zero;
                     WriteSchema(json, admin, hardware, sensors);
                     json.Flush();
                     buffer.WriteByte((byte)'\n');
@@ -225,6 +242,7 @@ static class Helper
             foreach (var s in h.Sensors)
                 w.WriteLine($"  {s.SensorType,-12} {s.Name,-36} {s.Value?.ToString("0.##") ?? "null"}  id={s.Identifier}");
         }
+        foreach (var problem in Problems) w.WriteLine(problem);
         computer.Close();
         return 0;
     }

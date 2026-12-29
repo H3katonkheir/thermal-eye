@@ -363,6 +363,9 @@ fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch, graphics:
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ended::Declined,
         Err(e) => return Ended::Failed(format!("Could not start the sensor helper: {}", e.message())),
     };
+    // Without administrator rights nothing else ends one that hangs, and it has nothing to
+    // put away, so it goes when this does.
+    let _leash = process.as_ref().filter(|_| launch == Launch::Plain).map(|process| launcher::leash(process.0));
 
     let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
         return Ended::Failed("Could not create a wait event".into());

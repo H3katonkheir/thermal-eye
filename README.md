@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" width="602" alt="Thermal Eye showing the temperatures and usage of each component, above a history graph">
+  <img src="assets/screenshot.png" width="524" alt="Thermal Eye showing the temperatures and usage of each component, above a history graph">
 </p>
 
 ## What it does
@@ -42,9 +42,9 @@
 - **Updates itself:** one click to install a new version.
 
 <p align="center">
-  <img src="assets/screenshot-compact.png" width="336" alt="The compact view of Thermal Eye">
+  <img src="assets/screenshot-compact.png" width="273" alt="The compact view of Thermal Eye">
   &nbsp;&nbsp;
-  <img src="assets/screenshot-cores.png" width="336" alt="The CPU row opened to show the usage, clock and power of every core">
+  <img src="assets/screenshot-cores.png" width="480" alt="The CPU row opened to show the usage, clock and power of every core">
 </p>
 
 ## Installing

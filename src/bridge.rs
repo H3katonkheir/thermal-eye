@@ -116,6 +116,18 @@ impl Shared {
     }
 }
 
+/// Blocks until the user asks to connect, carrying out any other commands
+/// meanwhile. Returns `false` if the command channel has closed (app quitting).
+fn wait_for_connect(shared: &Shared, inbox: &Receiver<Command>) -> bool {
+    loop {
+        match inbox.recv() {
+            Ok(Command::Connect) => return true,
+            Ok(command) => shared.handle(command),
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Starts the background thread that keeps the helper running.
 pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, check_updates: bool) -> Sender<Command> {
     let (commands, inbox) = channel();
@@ -129,6 +141,9 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
         let mut elevate = elevate;
         let mut try_task = true;
         let mut restarts = 0;
+        // True while the current launch is an automatic retry the user did not ask
+        // for, so recovery can refuse to raise a prompt in that case.
+        let mut auto_retry = false;
         loop {
             let missing = !driver::is_installed();
             shared.update(|monitor| monitor.driver_missing = missing);
@@ -142,6 +157,18 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
                 (true, true) if task_ready() => Launch::Task,
                 (true, _) => Launch::Elevated,
             };
+            // An automatic retry must never raise a prompt the user did not ask for:
+            // if recovery now needs one (the scheduled task is gone or failed), wait
+            // for the user rather than silently opening a UAC dialog.
+            if launch == Launch::Elevated && auto_retry {
+                shared.update(|monitor| monitor.link = Link::Lost("The sensor helper needs you to reconnect".into()));
+                logfile::write("Automatic recovery would need a prompt; waiting for the user to reconnect");
+                if !wait_for_connect(&shared, &inbox) {
+                    return;
+                }
+                (elevate, try_task, restarts, auto_retry) = (true, true, 0, false);
+                continue;
+            }
             let link = if launch == Launch::Elevated { Link::AwaitingConsent } else { Link::Starting };
             let description = match launch {
                 Launch::Task => "scheduled task",
@@ -156,7 +183,7 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
 
             let started = Instant::now();
             match session(&shared, &inbox, launch) {
-                Ended::Restart => (elevate, try_task) = (true, true),
+                Ended::Restart => (elevate, try_task, auto_retry) = (true, true, false),
                 Ended::Declined => {
                     logfile::write("Permission prompt declined, continuing with limited sensors");
                     elevate = false;
@@ -181,12 +208,13 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
                     loop {
                         match inbox.recv_timeout(delay) {
                             Ok(Command::Connect) => {
-                                (elevate, try_task, restarts) = (true, true, 0);
+                                (elevate, try_task, restarts, auto_retry) = (true, true, 0, false);
                                 break;
                             }
                             Ok(command) => shared.handle(command),
                             Err(RecvTimeoutError::Timeout) => {
                                 restarts += 1;
+                                auto_retry = true;
                                 logfile::write(format!("Restarting the sensor helper on its own (attempt {restarts})"));
                                 break;
                             }

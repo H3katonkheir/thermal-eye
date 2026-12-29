@@ -16,7 +16,9 @@ serves the copy in Program Files. Start it with `--no-elevate` to skip the promp
 with limited sensors.
 
 Every push is also built and tested by [GitHub Actions](../.github/workflows/build.yml),
-which keeps the installer as a downloadable artifact.
+which keeps the installer as a downloadable artifact. It then
+[updates the latest release](../.github/try-installer.ps1) with it, waits for readings,
+crashes and hangs the helper to see it replaced, and uninstalls.
 
 ## Layout
 
@@ -31,9 +33,10 @@ which keeps the installer as a downloadable artifact.
 | `src/tray.rs` | The temperature in the notification area |
 | `src/model.rs` | Turns the raw sensor list into components |
 | `src/history.rs` | Time series and statistics |
-| `src/bridge.rs` | Starts the helper, reads its pipe |
+| `src/bridge.rs` | Keeps the helper running, reads its pipe |
+| `src/launcher.rs` | Starts the helper when it runs as administrator |
 | `src/autostart.rs` | The scheduled task and Start with Windows |
-| `src/driver.rs` | Checks for the PawnIO driver |
+| `src/driver.rs` | Checks for the PawnIO driver and a new graphics driver |
 | `src/update.rs` | Finds, downloads and starts updates |
 | `src/manifest.rs` | The signed description of a release |
 | `src/logfile.rs` | The log, and removing personal details from it |

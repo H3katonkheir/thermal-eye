@@ -21,6 +21,11 @@ foreach ($exe in 'thermal-eye.exe', 'thermal-eye-sensors.exe') {
     if (-not $built.StartsWith($version)) { throw "$exe reports version $built, expected $version" }
 }
 
+# Setup does not install this either, and it is easy to miss: any PC with Rust on it has it.
+if (Select-String -Path dist\thermal-eye.exe -SimpleMatch 'VCRUNTIME140' -Quiet) {
+    throw 'thermal-eye.exe needs the Visual C++ runtime. See .cargo\config.toml.'
+}
+
 $iscc = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"

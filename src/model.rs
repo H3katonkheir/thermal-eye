@@ -291,6 +291,8 @@ type ReadLimit = Box<dyn Fn(&dyn Fn(SeriesId) -> Option<f32>) -> Option<Limit> +
 
 pub struct Monitor {
     pub link: Link,
+    /// The helper has full access, as it said when it connected.
+    elevated: bool,
     /// "Start with Windows" is on.
     pub autostart: bool,
     /// The PawnIO driver is not installed, so most temperatures are unavailable.
@@ -316,6 +318,7 @@ impl Monitor {
     pub fn new(topology: Topology) -> Self {
         Self {
             link: Link::Starting,
+            elevated: false,
             autostart: false,
             driver_missing: false,
             update: UpdateState::Idle,
@@ -336,6 +339,7 @@ impl Monitor {
     pub fn ingest(&mut self, line: &[u8]) {
         match serde_json::from_slice(line) {
             Ok(Message::Schema { admin, hardware, sensors }) => {
+                self.elevated = admin;
                 self.link = Link::Connected { elevated: admin };
                 logfile::write(format!(
                     "Helper reports {} hardware items, {} sensors, admin={admin}",
@@ -344,7 +348,13 @@ impl Monitor {
                 ));
                 self.apply_schema(&hardware, &sensors);
             }
-            Ok(Message::Values { v }) => self.apply_values(&v),
+            Ok(Message::Values { v }) => {
+                // They had stopped for a while, and are back.
+                if matches!(self.link, Link::Starting) {
+                    self.link = Link::Connected { elevated: self.elevated };
+                }
+                self.apply_values(&v);
+            }
             Ok(Message::Log { message }) => logfile::write(format!("Helper: {message}")),
             Err(e) => logfile::write(format!("Unreadable message from the helper: {e}")),
         }

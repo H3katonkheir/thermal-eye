@@ -21,8 +21,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -30,7 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{Error, PCWSTR, w};
 
 use crate::autostart;
-use crate::driver;
+use crate::driver::{self, GraphicsDriver};
+use crate::launcher;
 use crate::logfile;
 use crate::model::{Link, Monitor};
 use crate::update;
@@ -38,17 +39,19 @@ use crate::window;
 
 const HELPER: &str = "thermal-eye-sensors.exe";
 const CONNECT_TIMEOUT_MS: u32 = 30_000;
-/// The task needs no one to answer a prompt, so silence means it is not working.
-const TASK_CONNECT_TIMEOUT_MS: u32 = 10_000;
+/// How long to wait for the helper before looking at other requests.
+const SLICE_MS: u32 = 200;
 const DRIVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// The helper sends a line every second, so a longer gap means it is stuck.
-const SILENCE_LIMIT: Duration = Duration::from_secs(15);
-/// After a failure, start a fresh helper on its own a few times, so a crash does
+/// Readings older than this no longer count as current. The helper sends some every second.
+const STALE: Duration = Duration::from_secs(15);
+/// A helper this quiet is stuck. It has to be this long because the helper looks for the
+/// hardware before its first line, and waits for each hard disk to spin up after sleep.
+const STUCK_MS: u32 = 120_000;
+/// After a failure, a fresh helper starts by itself a few times, so that a crash does
 /// not leave the widget dark until someone clicks Reconnect.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 const MAX_RESTARTS: u32 = 3;
-/// A helper that ran this long before failing was working, so its restart count
-/// resets and the next failure is treated as the first again.
+/// A helper that ran this long was working, so its failure is the first again.
 const STEADY: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
@@ -84,6 +87,17 @@ enum Ended {
     /// The scheduled task did not produce a helper.
     TaskFailed,
     Failed(String),
+    /// The app is closing.
+    Closing,
+}
+
+/// How to start the helper, or `None` if that would take a prompt nobody asked for.
+fn choose(elevate: bool, try_task: bool, restarts: u32, task_ready: impl FnOnce() -> bool) -> Option<Launch> {
+    match elevate {
+        false => Some(Launch::Plain),
+        true if try_task && task_ready() => Some(Launch::Task),
+        true => (restarts == 0).then_some(Launch::Elevated),
+    }
 }
 
 struct Shared {
@@ -96,6 +110,15 @@ impl Shared {
     fn update(&self, change: impl FnOnce(&mut Monitor)) {
         change(&mut self.monitor.lock().unwrap());
         self.ctx.request_repaint();
+    }
+
+    /// Stops presenting the last readings as current. The next ones put that right.
+    fn pause(&self) {
+        let mut monitor = self.monitor.lock().unwrap();
+        if matches!(monitor.link, Link::Connected { .. }) {
+            monitor.link = Link::Starting;
+            self.ctx.request_repaint();
+        }
     }
 
     /// Carries out a request that does not affect the helper connection.
@@ -116,18 +139,6 @@ impl Shared {
     }
 }
 
-/// Blocks until the user asks to connect, carrying out any other commands
-/// meanwhile. Returns `false` if the command channel has closed (app quitting).
-fn wait_for_connect(shared: &Shared, inbox: &Receiver<Command>) -> bool {
-    loop {
-        match inbox.recv() {
-            Ok(Command::Connect) => return true,
-            Ok(command) => shared.handle(command),
-            Err(_) => return false,
-        }
-    }
-}
-
 /// Starts the background thread that keeps the helper running.
 pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, check_updates: bool) -> Sender<Command> {
     let (commands, inbox) = channel();
@@ -138,12 +149,11 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
         let enabled = autostart::is_enabled();
         shared.update(|monitor| monitor.autostart = enabled);
 
+        let mut graphics = GraphicsDriver::new();
         let mut elevate = elevate;
         let mut try_task = true;
+        // Starts in a row that nobody asked for. None of these may raise a prompt.
         let mut restarts = 0;
-        // True while the current launch is an automatic retry the user did not ask
-        // for, so recovery can refuse to raise a prompt in that case.
-        let mut auto_retry = false;
         loop {
             let missing = !driver::is_installed();
             shared.update(|monitor| monitor.driver_missing = missing);
@@ -152,75 +162,53 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
             }
 
             let task_ready = || helper_path().is_some_and(|helper| autostart::task_ready(&helper));
-            let launch = match (elevate, try_task) {
-                (false, _) => Launch::Plain,
-                (true, true) if task_ready() => Launch::Task,
-                (true, _) => Launch::Elevated,
-            };
-            // An automatic retry must never raise a prompt the user did not ask for:
-            // if recovery now needs one (the scheduled task is gone or failed), wait
-            // for the user rather than silently opening a UAC dialog.
-            if launch == Launch::Elevated && auto_retry {
-                shared.update(|monitor| monitor.link = Link::Lost("The sensor helper needs you to reconnect".into()));
-                logfile::write("Automatic recovery would need a prompt; waiting for the user to reconnect");
-                if !wait_for_connect(&shared, &inbox) {
-                    return;
-                }
-                (elevate, try_task, restarts, auto_retry) = (true, true, 0, false);
-                continue;
-            }
-            let link = if launch == Launch::Elevated { Link::AwaitingConsent } else { Link::Starting };
-            let description = match launch {
-                Launch::Task => "scheduled task",
-                Launch::Elevated => "UAC prompt",
-                Launch::Plain => "without elevation",
-            };
-            logfile::write(format!("Starting sensor helper: {description}"));
-            shared.update(|monitor| {
-                monitor.link = link;
-                monitor.launch = description;
-            });
-
+            let launch = choose(elevate, try_task, restarts, task_ready);
             let started = Instant::now();
-            match session(&shared, &inbox, launch) {
-                Ended::Restart => (elevate, try_task, auto_retry) = (true, true, false),
+            let ended = match launch {
+                Some(launch) => session(&shared, &inbox, launch, &mut graphics),
+                None => Ended::Failed("The sensor helper needs you to reconnect".into()),
+            };
+
+            let reason = match ended {
+                Ended::Closing => return,
+                Ended::Restart => {
+                    (elevate, try_task, restarts) = (true, true, 0);
+                    continue;
+                }
                 Ended::Declined => {
                     logfile::write("Permission prompt declined, continuing with limited sensors");
                     elevate = false;
+                    continue;
                 }
-                Ended::TaskFailed => {
+                Ended::TaskFailed if restarts == 0 => {
                     logfile::write("The scheduled task did not start the helper, falling back to a prompt");
                     try_task = false;
+                    continue;
                 }
-                Ended::Failed(reason) => {
-                    logfile::write(format!("Sensor helper problem: {reason}"));
-                    shared.update(|monitor| monitor.link = Link::Lost(reason));
-                    if started.elapsed() > STEADY {
-                        restarts = 0;
+                Ended::TaskFailed => "The sensor helper did not start".into(),
+                Ended::Failed(reason) => reason,
+            };
+
+            logfile::write(format!("Sensor helper problem: {reason}"));
+            shared.update(|monitor| monitor.link = Link::Lost(reason));
+            if started.elapsed() > STEADY {
+                restarts = 0;
+            }
+            let prompts = matches!(launch, None | Some(Launch::Elevated));
+            let delay = if prompts || restarts == MAX_RESTARTS { Duration::MAX } else { RESTART_DELAY };
+            loop {
+                match inbox.recv_timeout(delay) {
+                    Ok(Command::Connect) => {
+                        (elevate, try_task, restarts) = (true, true, 0);
+                        break;
                     }
-                    // Restart on our own a few times, but only where no prompt is needed,
-                    // so recovery never pops an unexpected UAC dialog.
-                    let delay = if launch != Launch::Elevated && restarts < MAX_RESTARTS {
-                        RESTART_DELAY
-                    } else {
-                        Duration::MAX
-                    };
-                    loop {
-                        match inbox.recv_timeout(delay) {
-                            Ok(Command::Connect) => {
-                                (elevate, try_task, restarts, auto_retry) = (true, true, 0, false);
-                                break;
-                            }
-                            Ok(command) => shared.handle(command),
-                            Err(RecvTimeoutError::Timeout) => {
-                                restarts += 1;
-                                auto_retry = true;
-                                logfile::write(format!("Restarting the sensor helper on its own (attempt {restarts})"));
-                                break;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        }
+                    Ok(command) => shared.handle(command),
+                    Err(RecvTimeoutError::Timeout) => {
+                        restarts += 1;
+                        logfile::write(format!("Restarting the sensor helper by itself (attempt {restarts})"));
+                        break;
                     }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         }
@@ -251,7 +239,7 @@ pub fn replay(path: PathBuf, monitor: Arc<Mutex<Monitor>>, ctx: egui::Context) -
     commands
 }
 
-fn helper_path() -> Option<PathBuf> {
+pub fn helper_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let installed = dir.join(HELPER);
@@ -259,7 +247,8 @@ fn helper_path() -> Option<PathBuf> {
         return Some(installed);
     }
     // Running from target/{debug,release} during development.
-    let dev = dir.parent()?.parent()?.join("sensors/bin/Release/net10.0-windows/win-x64").join(HELPER);
+    let target = dir.parent().filter(|parent| parent.ends_with("target"))?;
+    let dev = target.parent()?.join("sensors/bin/Release/net10.0-windows/win-x64").join(HELPER);
     dev.exists().then_some(dev)
 }
 
@@ -272,6 +261,46 @@ pub struct Handle(pub HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The app's end of the pipe.
+struct Pipe(HANDLE);
+
+impl Pipe {
+    fn create(name: &str) -> Option<Self> {
+        let name = wide(format!(r"\\.\pipe\{name}"));
+        // The helper of a window that was only just closed holds the name for another second.
+        for _ in 0..15 {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(name.as_ptr()),
+                    PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    0,
+                    1 << 20,
+                    0,
+                    None,
+                )
+            };
+            if !pipe.is_invalid() {
+                return Some(Self(pipe));
+            }
+            std::thread::sleep(Duration::from_millis(SLICE_MS.into()));
+        }
+        None
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        // Without the disconnect, a stuck helper would keep the name taken, and the task
+        // has no other name to give to the next one.
+        unsafe {
+            let _ = DisconnectNamedPipe(self.0);
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
@@ -291,50 +320,48 @@ pub fn launch(path: &Path, parameters: &str, elevate: bool) -> Result<Handle, Er
     Ok(Handle(info.hProcess))
 }
 
-fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch) -> Ended {
+fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch, graphics: &mut GraphicsDriver) -> Ended {
+    let description = match launch {
+        Launch::Task => "scheduled task",
+        Launch::Elevated => "UAC prompt",
+        Launch::Plain => "without elevation",
+    };
+    logfile::write(format!("Starting sensor helper: {description}"));
+    shared.update(|monitor| {
+        monitor.link = if launch == Launch::Elevated { Link::AwaitingConsent } else { Link::Starting };
+        monitor.launch = description;
+    });
+
     let Some(helper) = helper_path() else {
         return Ended::Failed(format!("{HELPER} is missing from the app folder"));
     };
-
-    let short_name = if launch == Launch::Task {
+    let name = if launch == Launch::Task {
         autostart::PIPE.to_owned()
     } else {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         format!("thermal-eye-{}-{stamp}", std::process::id())
     };
-    let full_name = wide(format!(r"\\.\pipe\{short_name}"));
-
-    let pipe = unsafe {
-        CreateNamedPipeW(
-            PCWSTR(full_name.as_ptr()),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            0,
-            1 << 20,
-            0,
-            None,
-        )
-    };
-    if pipe.is_invalid() {
+    let Some(pipe) = Pipe::create(&name) else {
         return match launch {
             Launch::Task => Ended::TaskFailed,
             _ => Ended::Failed("Could not create the sensor pipe".into()),
         };
-    }
-    let pipe = Handle(pipe);
+    };
 
-    let process = if launch == Launch::Task {
-        if !autostart::run_task() {
-            return Ended::TaskFailed;
-        }
-        None
-    } else {
-        match self::launch(&helper, &format!("--pipe {short_name}"), launch == Launch::Elevated) {
-            Ok(process) => Some(process),
-            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ended::Declined,
-            Err(e) => return Ended::Failed(format!("Could not start the sensor helper: {}", e.message())),
-        }
+    let arguments = format!("--pipe {name}");
+    let started = match launch {
+        Launch::Task if autostart::run_task() => Ok(None),
+        Launch::Task => return Ended::TaskFailed,
+        Launch::Elevated => std::env::current_exe()
+            .map_err(Error::from)
+            .and_then(|app| self::launch(&app, &format!("{} {arguments}", launcher::FLAG), true))
+            .map(Some),
+        Launch::Plain => self::launch(&helper, &arguments, false).map(Some),
+    };
+    let process = match started {
+        Ok(process) => process,
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ended::Declined,
+        Err(e) => return Ended::Failed(format!("Could not start the sensor helper: {}", e.message())),
     };
 
     let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
@@ -350,7 +377,7 @@ fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch) -> Ended 
             let wait = unsafe {
                 match &process {
                     Some(process) => WaitForMultipleObjects(&[event.0, process.0], false, CONNECT_TIMEOUT_MS),
-                    None => WaitForSingleObject(event.0, TASK_CONNECT_TIMEOUT_MS),
+                    None => WaitForSingleObject(event.0, CONNECT_TIMEOUT_MS),
                 }
             };
             if wait != WAIT_OBJECT_0 {
@@ -368,21 +395,25 @@ fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch) -> Ended 
         Err(e) => return Ended::Failed(format!("Pipe error: {}", e.message())),
     }
 
-    read_stream(shared, inbox, &pipe, &event, &mut overlapped)
+    read_stream(shared, inbox, &pipe, &event, &mut overlapped, graphics)
 }
 
 fn read_stream(
     shared: &Shared,
     inbox: &Receiver<Command>,
-    pipe: &Handle,
+    pipe: &Pipe,
     event: &Handle,
     overlapped: &mut OVERLAPPED,
+    graphics: &mut GraphicsDriver,
 ) -> Ended {
     const LOST: &str = "The sensor helper stopped";
     let mut chunk = vec![0u8; 64 * 1024];
     let mut line = Vec::with_capacity(64 * 1024);
     let mut next_driver_check = Instant::now();
+    // While the PC sleeps the clock runs on, but waiting does not. Readings go by the clock,
+    // because they get old either way. The helper goes by the waiting, because it sleeps too.
     let mut last_data = Instant::now();
+    let mut waited = 0;
 
     let stop_reading = |overlapped: &OVERLAPPED| {
         let mut ignored = 0;
@@ -403,13 +434,17 @@ fn read_stream(
 
         // Wait in short slices so a reconnect request is not stuck behind a read.
         loop {
-            let wait = unsafe { WaitForSingleObject(event.0, 200) };
+            let wait = unsafe { WaitForSingleObject(event.0, SLICE_MS) };
             if wait != WAIT_TIMEOUT {
                 break;
             }
             match inbox.try_recv() {
                 Err(TryRecvError::Empty) => {}
-                Ok(Command::Connect) | Err(TryRecvError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
+                    stop_reading(overlapped);
+                    return Ended::Closing;
+                }
+                Ok(Command::Connect) => {
                     stop_reading(overlapped);
                     return Ended::Restart;
                 }
@@ -424,11 +459,17 @@ fn read_stream(
                     stop_reading(overlapped);
                     return Ended::Restart;
                 }
+                if graphics.was_replaced() {
+                    stop_reading(overlapped);
+                    return Ended::Failed("The graphics driver was updated".into());
+                }
             }
 
-            // A helper that is still connected but has gone quiet is stuck; drop it
-            // so the supervisor can start a fresh one instead of showing stale data.
-            if last_data.elapsed() > SILENCE_LIMIT {
+            if last_data.elapsed() > STALE {
+                shared.pause();
+            }
+            waited += SLICE_MS;
+            if waited > STUCK_MS {
                 stop_reading(overlapped);
                 return Ended::Failed("The sensor helper stopped responding".into());
             }
@@ -442,6 +483,7 @@ fn read_stream(
         }
 
         last_data = Instant::now();
+        waited = 0;
         for &byte in &chunk[..received as usize] {
             if byte == b'\n' {
                 shared.update(|monitor| monitor.ingest(&line));
@@ -450,5 +492,49 @@ fn read_stream(
                 line.push(byte);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::Topology;
+
+    #[test]
+    fn readings_from_before_a_pause_are_not_current_until_new_ones_arrive() {
+        let monitor = Arc::new(Mutex::new(Monitor::new(Topology::default())));
+        let shared = Shared { monitor: monitor.clone(), ctx: egui::Context::default(), updates: channel().0 };
+        let is_connected = || matches!(monitor.lock().unwrap().link, Link::Connected { elevated: true });
+
+        shared.update(|monitor| monitor.ingest(br#"{"t":"schema","admin":true,"hardware":[],"sensors":[]}"#));
+        assert!(is_connected());
+        shared.pause();
+        assert!(!is_connected());
+        shared.update(|monitor| monitor.ingest(br#"{"t":"values","v":[]}"#));
+        assert!(is_connected());
+    }
+
+    #[test]
+    fn a_restart_nobody_asked_for_never_raises_a_prompt() {
+        for try_task in [true, false] {
+            for task_ready in [true, false] {
+                for restarts in 1..=MAX_RESTARTS {
+                    assert_ne!(choose(true, try_task, restarts, || task_ready), Some(Launch::Elevated));
+                }
+            }
+        }
+        assert_eq!(choose(true, true, 1, || true), Some(Launch::Task));
+        assert_eq!(choose(true, true, 0, || false), Some(Launch::Elevated), "the user is there to answer");
+        assert_eq!(choose(false, true, 1, || true), Some(Launch::Plain), "a declined prompt stays declined");
+    }
+
+    #[test]
+    fn the_pipe_name_is_free_again_while_a_stuck_helper_still_holds_its_end() {
+        let name = format!("thermal-eye-test-{}", std::process::id());
+        let pipe = Pipe::create(&name).unwrap();
+        let helper = std::fs::OpenOptions::new().write(true).open(format!(r"\\.\pipe\{name}")).unwrap();
+        drop(pipe);
+        assert!(Pipe::create(&name).is_some());
+        drop(helper);
     }
 }

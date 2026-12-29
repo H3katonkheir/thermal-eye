@@ -377,7 +377,9 @@ impl<'a> Builder<'a> {
         let mut rows = Vec::new();
         let mut die_temps: BTreeMap<usize, Row> = BTreeMap::new();
         for sensor in self.of(hw).into_iter().filter(|s| s.kind == "Temperature") {
-            if is_summary(&sensor.name) {
+            // Intel reports each core's margin below TjMax as a Temperature sensor;
+            // it is a distance, not a reading, so it must not count towards the figures.
+            if is_summary(&sensor.name) || sensor.name.ends_with("Distance to TjMax") {
                 continue;
             }
             if let Some(die) = ccd_number(&sensor.name) {
@@ -400,7 +402,9 @@ impl<'a> Builder<'a> {
         let avg = self.derive("cpu/avg", Rule::Mean(mean));
         let usage = self.find(hw, "Load", "CPU Total");
         let extras = [
-            self.reading(hw, "Power", "Package", "Package", Unit::Watts),
+            // "Package" is AMD; Intel names the same figure "CPU Package".
+            self.reading(hw, "Power", "Package", "Package", Unit::Watts)
+                .or_else(|| self.reading(hw, "Power", "CPU Package", "Package", Unit::Watts)),
             self.reading(hw, "Clock", "Cores (Average Effective)", "Avg clock", Unit::Megahertz),
         ];
         self.components.push(Component {
@@ -441,9 +445,11 @@ impl<'a> Builder<'a> {
             let all: Vec<SeriesId> = members.iter().flat_map(|(_, s)| s.iter().copied()).collect();
             let usage = self.derive(&format!("die/{number}/usage"), Rule::Mean(all));
 
+            // Intel has no per-die temperature and one shared L3, so "CCD" would mislead.
+            let default_label = if hw.name.contains("Intel") { "Cores".to_owned() } else { format!("CCD{number}") };
             let mut row = temps.get(&number).cloned().unwrap_or(Row {
                 key: format!("die:{number}"),
-                label: format!("CCD{number}"),
+                label: default_label,
                 temp: None,
                 usage: None,
                 extras: Vec::new(),
@@ -467,7 +473,10 @@ impl<'a> Builder<'a> {
         let n = core + 1;
         let name = format!("Core #{n}");
         let effective = format!("{name} (Effective)");
-        let clock = self.find(hw, "Clock", &effective).or_else(|| self.find(hw, "Clock", &name));
+        let clock = self
+            .find(hw, "Clock", &effective)
+            .or_else(|| self.find(hw, "Clock", &name))
+            .or_else(|| self.nth_core_clock(hw, core));
         let power = self.find(hw, "Power", &format!("{name} (SMU)")).or_else(|| self.find(hw, "Power", &name));
         Core {
             key: format!("core:{n}"),
@@ -478,14 +487,29 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// AMD names a core's clock `Core #n`; Intel names it `CPU Core #n`, `P-Core #n`
+    /// or `E-Core #n`, one per core in core order, so fall back to the nth of those.
+    fn nth_core_clock(&mut self, hw: &HardwareDef, core: usize) -> Option<SeriesId> {
+        let sensor = self
+            .of(hw)
+            .into_iter()
+            .filter(|s| s.kind == "Clock" && s.name.contains("Core #"))
+            .nth(core)?;
+        Some(self.history.id(&sensor.id))
+    }
+
     /// Per-thread load sensors, grouped by physical core. The library names them
     /// either `CPU Core #c Thread #t` or, on this generation, `CPU Core #<logical>`.
     fn cpu_threads(&mut self, hw: &HardwareDef) -> BTreeMap<usize, Vec<SeriesId>> {
         let mut threads: BTreeMap<usize, Vec<SeriesId>> = BTreeMap::new();
+        // When any load sensor carries a `Thread #` suffix the library numbers them by
+        // core (`CPU Core #c` and `CPU Core #c Thread #t`), including single-thread cores
+        // such as Intel's E-cores; otherwise the number is the logical processor.
+        let numbered_by_core = self.of(hw).iter().any(|s| s.kind == "Load" && s.name.contains("Thread"));
         for sensor in self.of(hw).into_iter().filter(|s| s.kind == "Load") {
             let Some(rest) = sensor.name.strip_prefix("CPU Core #") else { continue };
             let Some(number) = leading_number(rest) else { continue };
-            let core = if rest.contains("Thread") {
+            let core = if numbered_by_core {
                 number - 1
             } else {
                 self.topology.core_of(number - 1).unwrap_or(number - 1)
@@ -528,7 +552,11 @@ impl<'a> Builder<'a> {
             ) {
                 extras.push(Extra::Capacity { label: "VRAM".into(), used, total, to_gb: 1.0 / 1024.0 });
             }
-            extras.extend(self.reading(hw, "Fan", "GPU Fan", "Fan", Unit::Rpm));
+            // A card with more than one fan names them "GPU Fan 1", "GPU Fan 2", …
+            extras.extend(
+                self.reading(hw, "Fan", "GPU Fan", "Fan", Unit::Rpm)
+                    .or_else(|| self.reading(hw, "Fan", "GPU Fan 1", "Fan", Unit::Rpm)),
+            );
 
             self.components.push(Component {
                 key,

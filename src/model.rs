@@ -9,7 +9,7 @@ use crate::logfile;
 use crate::topology::Topology;
 
 /// Temperatures outside this range are disconnected inputs or failed reads
-/// (without driver access the CPU reports a literal 0).
+/// (without driver access the CPU reports a literal 0, also for its clocks and power).
 const PLAUSIBLE_TEMP: std::ops::RangeInclusive<f32> = 1.0..=150.0;
 /// What the library adds to a core's name for how far it is below its limit.
 const DISTANCE: &str = " Distance to TjMax";
@@ -303,6 +303,8 @@ pub struct Monitor {
     pub history: History,
     topology: Topology,
     bindings: Vec<Binding>,
+    /// The CPU's clocks, and its power readings.
+    cpu_activity: [Vec<SeriesId>; 2],
     derived: Vec<Derived>,
     /// What each temperature sensor is judged by. One without is only listed.
     limits: HashMap<SeriesId, Limit>,
@@ -323,6 +325,7 @@ impl Monitor {
             history: History::default(),
             topology,
             bindings: Vec::new(),
+            cpu_activity: Default::default(),
             derived: Vec::new(),
             limits: HashMap::new(),
             reported: Vec::new(),
@@ -388,6 +391,13 @@ impl Monitor {
                 is_temperature: sensor.kind == "Temperature",
             })
             .collect();
+        let cpus: Vec<&str> = hardware.iter().filter(|item| item.kind == "Cpu").map(|item| item.id.as_str()).collect();
+        self.cpu_activity = ["Clock", "Power"].map(|kind| {
+            let of_kind = |sensor: &&SensorDef| sensor.kind == kind && cpus.contains(&sensor.hw.as_str());
+            // The bus runs at its speed whatever the CPU does.
+            let sensors = sensors.iter().filter(of_kind).filter(|sensor| sensor.name != "Bus Speed");
+            sensors.map(|sensor| self.history.id(&sensor.id)).collect()
+        });
     }
 
     fn apply_values(&mut self, values: &[Option<f32>]) {
@@ -395,6 +405,12 @@ impl Monitor {
             let Some(value) = value else { continue };
             if !binding.is_temperature || PLAUSIBLE_TEMP.contains(value) {
                 self.history.set(binding.series, *value);
+            }
+        }
+        // One core can rest at 0, but not all of them at once.
+        for sensors in &self.cpu_activity {
+            if !sensors.iter().any(|&sensor| self.history.pending(sensor) > 0.0) {
+                sensors.iter().for_each(|&sensor| self.history.set(sensor, f32::NAN));
             }
         }
         for rule in &self.derived {

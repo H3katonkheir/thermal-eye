@@ -17,6 +17,8 @@
 - Each heading says whether its column is about now or the selected span.
 - When the sensor helper stops, current readings turn into dashes instead of
   keeping their last value. Max, Min and the graph stay.
+- Without the PawnIO driver, cores show only their usage. They used to read
+  0 MHz and 0 W as well.
 - The graph gives temperatures and usage a scale each, so usage lines are no
   longer dashed. Temperatures run from 20° to 100°, or further when they have to,
   lines are named where they end, and a part's limit appears once the part comes
@@ -36,6 +38,7 @@
 - Everything works from the keyboard and with screen readers such as Narrator.
 - Small text is easier to read, and small buttons are easier to hit.
 - **Copy details** includes the limit of each sensor and how often it was passed.
+- Fix: a setting changed right before minimising could be lost.
 
 ## v0.3.4 (2026-12-16)
 

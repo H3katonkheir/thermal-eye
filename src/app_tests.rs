@@ -524,6 +524,8 @@ fn cores_with_no_clock_or_power_take_less_room() {
         }
     });
     assert_eq!(widget.height(), full - 2.0 * 2.0 * 13.5);
+    widget.hover(widget.find("16").center());
+    assert!(widget.shows("Core 16"), "there is nothing to add to its name");
 }
 
 #[test]
@@ -587,9 +589,8 @@ fn stopped_fans_are_hidden_but_a_gpu_in_zero_rpm_mode_is_not() {
 
 #[test]
 fn frequencies_switch_units_at_a_gigahertz() {
-    assert_eq!(frequency(Some(5520.0)), "5.52 GHz");
-    assert_eq!(frequency(Some(138.4)), "138 MHz");
-    assert_eq!(frequency(None), "—");
+    assert_eq!(frequency(5520.0), "5.52 GHz");
+    assert_eq!(frequency(138.4), "138 MHz");
 }
 
 #[test]

@@ -404,7 +404,8 @@ impl ThermalEye {
         let id = ui.scope_id().with(("core", &core.key));
         let load = usage.map_or("—".to_owned(), percent);
         let warmth = temp.map_or(String::new(), |celsius| format!(", {}", self.temp(celsius)));
-        let name = format!("{}{warmth}, usage {load}, {}", core.label, frequency(clock.now));
+        let speed = clock.now.map_or(String::new(), |clock| format!(", {}", frequency(clock)));
+        let name = format!("{}{warmth}, usage {load}{speed}", core.label);
         let response = if self.config.graph_open {
             press(ui, cell, id, Role::CheckBox, &name, Some(graphed))
         } else {
@@ -452,15 +453,13 @@ impl ThermalEye {
         }
 
         response.on_hover_ui(|ui| {
-            let mut help = format!("{}: {}{}", core.label, frequency(clock.now), warmth);
+            let now = [clock.now.map(frequency), temp.map(|celsius| self.temp(celsius))];
+            let now = now.into_iter().flatten().collect::<Vec<_>>().join(", ");
+            let mut help = if now.is_empty() { core.label.clone() } else { format!("{}: {now}", core.label) };
             if !is_live(&self.config) {
                 let span = span_name(&self.config);
                 if let (Some(low), Some(high)) = (clock.low, clock.high) {
-                    help.push_str(&format!(
-                        "\nBetween {} and {} in the last {span}",
-                        frequency(Some(low)),
-                        frequency(Some(high))
-                    ));
+                    help.push_str(&format!("\nBetween {} and {} in the last {span}", frequency(low), frequency(high)));
                 }
                 if let Some(high) = core.temp.and_then(|id| self.reading(monitor, Reading::Max, id)) {
                     help.push_str(&format!("\nUp to {} in the last {span}", self.temp(high)));
@@ -509,12 +508,8 @@ fn extras_row(ui: &Ui, grid: &Grid, rect: Rect, values: &[(String, String)]) {
     }
 }
 
-pub(super) fn frequency(megahertz: Option<f32>) -> String {
-    match megahertz {
-        None => "—".into(),
-        Some(mhz) if mhz >= 1000.0 => format!("{:.2} GHz", mhz / 1000.0),
-        Some(mhz) => format!("{mhz:.0} MHz"),
-    }
+pub(super) fn frequency(megahertz: f32) -> String {
+    if megahertz >= 1000.0 { format!("{:.2} GHz", megahertz / 1000.0) } else { format!("{megahertz:.0} MHz") }
 }
 
 /// Label and formatted value of each extra reading that has one, or had one when the
@@ -529,7 +524,7 @@ pub(super) fn extra_values(monitor: &Monitor, extras: &[Extra]) -> Vec<(String, 
             Extra::Reading { label, series, unit } => {
                 let value = last(*series)?;
                 let text = match unit {
-                    Unit::Megahertz => frequency(Some(value)),
+                    Unit::Megahertz => frequency(value),
                     Unit::Watts => format!("{value:.0} W"),
                     Unit::Rpm if value < 1.0 && label != "Fan" => return None,
                     Unit::Rpm => format!("{value:.0} RPM"),

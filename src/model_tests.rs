@@ -72,6 +72,25 @@ fn cores_sit_on_their_die_and_the_larger_cache_is_marked() {
 }
 
 #[test]
+fn clocks_and_power_are_missing_if_all_of_them_read_zero() {
+    let mut monitor = monitor();
+    let core = |monitor: &Monitor, die: usize| component(monitor, "cpu").dies[die].cores[0].clone();
+    let (first, last) = (core(&monitor, 0), core(&monitor, 1));
+    let latest = |monitor: &Monitor, id: Option<SeriesId>| monitor.latest(id.unwrap());
+    let read = |monitor: &mut Monitor, clock: f32, power: f32| {
+        sample(monitor, &[("/amdcpu/0/clock/4", clock), ("/amdcpu/0/clock/20", 0.0), ("/amdcpu/0/power/1", power)]);
+    };
+
+    // As without the driver.
+    read(&mut monitor, 0.0, 0.0);
+    assert_eq!([first.clock, last.clock, first.power].map(|id| latest(&monitor, id)), [None; 3]);
+
+    // A core at rest while another works.
+    read(&mut monitor, 4200.0, 7.5);
+    assert_eq!([first.clock, last.clock, first.power].map(|id| latest(&monitor, id)), [Some(4200.0), Some(0.0), Some(7.5)]);
+}
+
+#[test]
 fn core_usage_averages_its_two_threads() {
     let mut monitor = monitor();
     // Logical processors 0 and 1 share physical core 1.

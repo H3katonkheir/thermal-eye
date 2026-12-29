@@ -374,8 +374,6 @@ impl ThermalEye {
     fn close(&mut self, ctx: &Context) {
         if self.closes_to_tray() && self.tray.as_ref().is_some_and(Tray::hide_window) {
             self.explain_tray();
-            // Hidden windows may not be drawn, so this cannot wait for `persist`.
-            self.save();
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -568,13 +566,6 @@ impl ThermalEye {
         }
     }
 
-    /// Writes settings at most every few seconds.
-    fn persist(&mut self) {
-        if self.config != self.saved && self.last_save.elapsed() > Duration::from_secs(3) {
-            self.save();
-        }
-    }
-
     fn save(&mut self) {
         self.config.save();
         self.saved = self.config.clone();
@@ -650,7 +641,6 @@ impl ThermalEye {
             }
         }
         self.resize_to(&ctx, vec2(grid.width, (fixed + visible_table_h).ceil()));
-        self.persist();
         if let Some(tray) = &self.tray {
             tray.sync(&self.config);
         }
@@ -661,6 +651,14 @@ impl ThermalEye {
 impl eframe::App for ThermalEye {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         SURFACE.to_normalized_gamma_f32()
+    }
+
+    /// Writes changed settings, at most once a second. Unlike `ui`, this also runs
+    /// while the window is minimised or hidden.
+    fn logic(&mut self, _ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.config != self.saved && self.last_save.elapsed() > Duration::from_secs(1) {
+            self.save();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {

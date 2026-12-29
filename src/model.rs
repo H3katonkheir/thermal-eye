@@ -51,12 +51,15 @@ impl SensorDef {
 
 /// One sensor exactly as reported, for the diagnostics report.
 pub struct RawSensor {
+    /// Its number among the sensors of its kind, which is how the library ends its ID.
+    pub number: String,
     pub name: String,
     pub kind: String,
     pub series: SeriesId,
 }
 
 pub struct RawHardware {
+    pub id: String,
     pub name: String,
     pub kind: String,
     pub sensors: Vec<RawSensor>,
@@ -303,7 +306,7 @@ pub struct Monitor {
     pub hardware: Vec<RawHardware>,
     pub components: Vec<Component>,
     pub history: History,
-    topology: Topology,
+    pub topology: Topology,
     bindings: Vec<Binding>,
     /// The CPU's clocks, and its power readings.
     cpu_activity: [Vec<SeriesId>; 2],
@@ -381,12 +384,14 @@ impl Monitor {
         self.hardware = hardware
             .iter()
             .map(|item| RawHardware {
+                id: item.id.clone(),
                 name: item.name.clone(),
                 kind: item.kind.clone(),
                 sensors: sensors
                     .iter()
                     .filter(|sensor| sensor.hw == item.id)
                     .map(|sensor| RawSensor {
+                        number: sensor.id.rsplit('/').next().unwrap_or_default().to_owned(),
                         name: sensor.name.clone(),
                         kind: sensor.kind.clone(),
                         series: self.history.id(&sensor.id),

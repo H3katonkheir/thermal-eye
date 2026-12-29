@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{Error, PCWSTR, w};
 
 use crate::autostart;
-use crate::driver;
+use crate::driver::{self, GraphicsDriver};
 use crate::logfile;
 use crate::model::{Link, Monitor};
 use crate::update;
@@ -148,6 +148,7 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
         let enabled = autostart::is_enabled();
         shared.update(|monitor| monitor.autostart = enabled);
 
+        let mut graphics = GraphicsDriver::new();
         let mut elevate = elevate;
         let mut try_task = true;
         // Starts in a row that nobody asked for. None of these may raise a prompt.
@@ -163,7 +164,7 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
             let launch = choose(elevate, try_task, restarts, task_ready);
             let started = Instant::now();
             let ended = match launch {
-                Some(launch) => session(&shared, &inbox, launch),
+                Some(launch) => session(&shared, &inbox, launch, &mut graphics),
                 None => Ended::Failed("The sensor helper needs you to reconnect".into()),
             };
 
@@ -317,7 +318,7 @@ pub fn launch(path: &Path, parameters: &str, elevate: bool) -> Result<Handle, Er
     Ok(Handle(info.hProcess))
 }
 
-fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch) -> Ended {
+fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch, graphics: &mut GraphicsDriver) -> Ended {
     let description = match launch {
         Launch::Task => "scheduled task",
         Launch::Elevated => "UAC prompt",
@@ -389,7 +390,7 @@ fn session(shared: &Shared, inbox: &Receiver<Command>, launch: Launch) -> Ended 
         Err(e) => return Ended::Failed(format!("Pipe error: {}", e.message())),
     }
 
-    read_stream(shared, inbox, &pipe, &event, &mut overlapped)
+    read_stream(shared, inbox, &pipe, &event, &mut overlapped, graphics)
 }
 
 fn read_stream(
@@ -398,6 +399,7 @@ fn read_stream(
     pipe: &Pipe,
     event: &Handle,
     overlapped: &mut OVERLAPPED,
+    graphics: &mut GraphicsDriver,
 ) -> Ended {
     const LOST: &str = "The sensor helper stopped";
     let mut chunk = vec![0u8; 64 * 1024];
@@ -451,6 +453,10 @@ fn read_stream(
                 if shared.monitor.lock().unwrap().driver_missing && driver::is_installed() {
                     stop_reading(overlapped);
                     return Ended::Restart;
+                }
+                if graphics.was_replaced() {
+                    stop_reading(overlapped);
+                    return Ended::Failed("The graphics driver was updated".into());
                 }
             }
 

@@ -35,7 +35,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::app::ThermalEye;
 use crate::config::{self, Config};
-use crate::model::Monitor;
+use crate::model::{Link, Monitor};
 use crate::theme::{TITLE_BG, heat_text};
 
 /// Clicks on the icon arrive as this message.
@@ -176,6 +176,11 @@ struct Drawn {
 /// The hottest current reading among the components on show, in the chosen unit.
 /// Its colour follows the limits of the component it came from, as in the table.
 fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
+    // A stale number looks exactly like a live one, so show none (the plain icon)
+    // while the sensor feed is down rather than leave the last reading in the tray.
+    if let Link::Lost(reason) = &monitor.link {
+        return Reading { face: None, tip: format!("Thermal Eye\n{reason}") };
+    }
     let mut hottest: Option<(f32, Color32)> = None;
     let mut tip = String::from("Thermal Eye");
     let shown = monitor.components.iter().filter(|c| !config::contains(&settings.hidden, &c.key));

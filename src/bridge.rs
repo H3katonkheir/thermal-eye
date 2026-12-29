@@ -6,7 +6,7 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +41,15 @@ const CONNECT_TIMEOUT_MS: u32 = 30_000;
 /// The task needs no one to answer a prompt, so silence means it is not working.
 const TASK_CONNECT_TIMEOUT_MS: u32 = 10_000;
 const DRIVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// The helper sends a line every second, so a longer gap means it is stuck.
+const SILENCE_LIMIT: Duration = Duration::from_secs(15);
+/// After a failure, start a fresh helper on its own a few times, so a crash does
+/// not leave the widget dark until someone clicks Reconnect.
+const RESTART_DELAY: Duration = Duration::from_secs(5);
+const MAX_RESTARTS: u32 = 3;
+/// A helper that ran this long before failing was working, so its restart count
+/// resets and the next failure is treated as the first again.
+const STEADY: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -119,6 +128,7 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
 
         let mut elevate = elevate;
         let mut try_task = true;
+        let mut restarts = 0;
         loop {
             let missing = !driver::is_installed();
             shared.update(|monitor| monitor.driver_missing = missing);
@@ -144,6 +154,7 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
                 monitor.launch = description;
             });
 
+            let started = Instant::now();
             match session(&shared, &inbox, launch) {
                 Ended::Restart => (elevate, try_task) = (true, true),
                 Ended::Declined => {
@@ -157,14 +168,31 @@ pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevate: bool, ch
                 Ended::Failed(reason) => {
                     logfile::write(format!("Sensor helper problem: {reason}"));
                     shared.update(|monitor| monitor.link = Link::Lost(reason));
+                    if started.elapsed() > STEADY {
+                        restarts = 0;
+                    }
+                    // Restart on our own a few times, but only where no prompt is needed,
+                    // so recovery never pops an unexpected UAC dialog.
+                    let delay = if launch != Launch::Elevated && restarts < MAX_RESTARTS {
+                        RESTART_DELAY
+                    } else {
+                        Duration::MAX
+                    };
                     loop {
-                        match inbox.recv() {
-                            Ok(Command::Connect) => break,
+                        match inbox.recv_timeout(delay) {
+                            Ok(Command::Connect) => {
+                                (elevate, try_task, restarts) = (true, true, 0);
+                                break;
+                            }
                             Ok(command) => shared.handle(command),
-                            Err(_) => return,
+                            Err(RecvTimeoutError::Timeout) => {
+                                restarts += 1;
+                                logfile::write(format!("Restarting the sensor helper on its own (attempt {restarts})"));
+                                break;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
                     }
-                    (elevate, try_task) = (true, true);
                 }
             }
         }
@@ -326,6 +354,7 @@ fn read_stream(
     let mut chunk = vec![0u8; 64 * 1024];
     let mut line = Vec::with_capacity(64 * 1024);
     let mut next_driver_check = Instant::now();
+    let mut last_data = Instant::now();
 
     let stop_reading = |overlapped: &OVERLAPPED| {
         let mut ignored = 0;
@@ -368,6 +397,13 @@ fn read_stream(
                     return Ended::Restart;
                 }
             }
+
+            // A helper that is still connected but has gone quiet is stuck; drop it
+            // so the supervisor can start a fresh one instead of showing stale data.
+            if last_data.elapsed() > SILENCE_LIMIT {
+                stop_reading(overlapped);
+                return Ended::Failed("The sensor helper stopped responding".into());
+            }
         }
 
         let mut received = 0u32;
@@ -377,6 +413,7 @@ fn read_stream(
             }
         }
 
+        last_data = Instant::now();
         for &byte in &chunk[..received as usize] {
             if byte == b'\n' {
                 shared.update(|monitor| monitor.ingest(&line));

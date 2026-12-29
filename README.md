@@ -28,14 +28,14 @@
 - **Every core:** open the CPU row to see how busy each core is, with its clock, and its
   power or temperature, grouped by die.
 - **Compact view:** a small window that stays out of the way, and can stay on top.
-- **In the tray:** the highest reading sits by the clock, with every component in its
-  tooltip. A part that gets too warm takes its place, in amber or red. Click it to bring
-  the window back. Windows hides new tray icons at first, so look under **^**, and drag it
-  out to keep it in view. Turn it off with **Temperature in tray** in Settings. While the
-  icon is there, the window keeps off the taskbar; turn **Hide taskbar button** off to
-  give it a button too. With **Close to tray** on, the close button hides the window
-  instead, and **Exit** in the icon's menu quits. **Start minimised** opens it out of the
-  way at launch.
+- **In the tray:** the highest reading of your CPU, graphics card, RAM and drives sits by
+  the clock, with every component in its tooltip. Any part that gets too warm takes its
+  place, in amber or red. Click it to bring the window back. Windows hides new tray icons
+  at first, so look under **^**, and drag it out to keep it in view. Turn it off with
+  **Temperature in tray** in Settings. While the icon is there, the window keeps off the
+  taskbar; turn **Hide taskbar button** off to give it a button too. With **Close to tray**
+  on, the close button hides the window instead, and **Exit** in the icon's menu quits.
+  **Start minimised** opens it out of the way at launch.
 - **Warnings at a glance:** the bar in each row fills up as a part nears its limit. If it
   stays too warm, the row turns amber or red and names the sensor, its temperature and its
   limit.
@@ -56,16 +56,44 @@
 3. Approve the permission prompt. It won't ask again, including at sign-in.
 
 You need 64-bit Windows 11. Windows 10 should work too, with square corners. There is
-nothing else to install first.
+nothing else to install first. On PCs where Smart App Control is on, Windows blocks the
+installer and has [no way to allow a single app](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003),
+so Thermal Eye can't be installed there until it is signed.
+
+### What Setup adds
+
+Windows keeps most temperatures away from ordinary apps, so Setup adds two things:
+
+- **A helper that runs as administrator** whenever Thermal Eye is open, without asking each
+  time. It reads the sensors and takes no commands. The window itself has no such rights.
+- **[PawnIO](https://pawnio.eu), a kernel driver** that other monitoring apps use too. The
+  temperatures of the CPU, RAM and motherboard come through it. You can untick it, and
+  still see GPU and drive temperatures, and usage for everything.
+
+Thermal Eye shows a message about what it can't read. Close that, and it stays away.
+Settings keeps a button in case you change your mind.
+
+On a Windows account that isn't an administrator, the prompt comes back at each start,
+asking for an administrator's password. To do without, cancel it and close the message.
 
 > [!WARNING]
-> **FACEIT players:** temperatures for the CPU, RAM and motherboard come through a
-> driver called [PawnIO](https://pawnio.eu), which the FACEIT anti-cheat blocks. Setup
-> offers it as an option, so leave it unticked. You will still see GPU and drive
-> temperatures, and usage for everything.
+> **FACEIT players:** the FACEIT anti-cheat blocks older versions of PawnIO, and
+> [asks for the latest](https://support.faceit.com/hc/en-us/articles/360014237259--Forbidden-driver-error-message-and-blocked-drivers).
+> Setup installs 2.2.0, which should be new enough, but that is up to FACEIT and can change.
+> To be safe, untick PawnIO in Setup.
 
-To remove Thermal Eye, use **Installed apps** in Windows Settings. PawnIO stays behind
-in case other apps use it, and can be removed the same way.
+To remove Thermal Eye, use **Installed apps** in Windows Settings. Your settings go with it.
+PawnIO stays behind in case other apps use it, and can be removed the same way.
+
+### Checked on
+
+So far, one PC: a Ryzen 9 9950X3D and a Radeon RX 9070 XT on a Gigabyte X870E AORUS ELITE
+X3D, with Windows 11. For anything else, Thermal Eye goes by the names that
+[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) gives
+its sensors, and is tested with those of Intel CPUs, older Ryzens and GeForce cards.
+
+Is yours different? [Report how it does](https://github.com/H3katonkheir/thermal-eye/issues/new?template=checked.yml),
+right or wrong, and it joins this list.
 
 ## Reading the numbers
 
@@ -90,7 +118,8 @@ match. History is kept in memory, so it starts again when the app closes. To sta
 again yourself, click the bin after the spans. **Undo** takes its place for ten seconds.
 
 - **CPU temperature:** Hot and Max include Tctl, the value a Ryzen's fans follow. Avg uses
-  only the die sensors, because Tctl can read well above them.
+  only the die sensors, because Tctl can read well above them. Some older Ryzens add up to
+  27° to Tctl on purpose. They report the real figure as Tdie, so only that one counts.
 - **Core temperature:** Intel CPUs report one for each core. Ryzen CPUs report one for each
   die instead, so it appears on the CCD rows, and each core shows its power.
 - **Clock speeds:** these are effective clocks, so idle cores read in MHz.
@@ -98,9 +127,11 @@ again yourself, click the bin after the spans. **Undo** takes its place for ten 
 - **Drive usage:** how busy the drive is reading and writing, as in Task Manager. The
   Storage row shows the busiest drive, not how full the drives are.
 - **Motherboard sensors:** the CPU socket sensor is listed, but left out of the System
-  figures so that row doesn't just repeat the CPU. Boards the app has no labels for
-  show generic names such as `Temperature 1`.
-- **Fans:** headers reading 0 RPM are hidden, since most have nothing plugged in.
+  figures so that row doesn't just repeat the CPU. Inputs with only a number, such as
+  `Temperature 1`, are left out too. Nothing says what they measure, and one with nothing
+  connected can read 118°. On a board with no other names, the System row shows dashes.
+- **Fans:** headers reading 0 RPM are hidden, since most have nothing plugged in. A graphics
+  card shows its fastest fan.
 
 Everything also works from the keyboard: Tab moves between the controls, Space or Enter
 presses them, and Esc leaves Settings. Screen readers such as Narrator can read out every
@@ -139,13 +170,23 @@ Every update is signed, and the app refuses anything without a valid signature.
 
 ## Something not working?
 
-Open Settings (the gear icon), click **Copy details** next to **Diagnostics**, and paste
-it into a [new issue](https://github.com/H3katonkheir/thermal-eye/issues/new), along with
-what you expected to see.
+Open Settings (the gear icon) and click **Open GitHub** next to **Report a problem**. That
+copies the details of your PC and opens a form to paste them into. **Copy details** only
+copies them.
 
-It lists your hardware, its readings and limits, and recent log messages, so you can read
-it first. Your username and PC name are removed, and drive serial numbers are never
-collected. The full log is at `%LOCALAPPDATA%\ThermalEye\thermal-eye.log`.
+The details are plain text, so you can read them first: your hardware, its readings and
+limits, and recent log messages. Your username and PC name are removed, and drive serial
+numbers are never collected. The full log is at `%LOCALAPPDATA%\ThermalEye\thermal-eye.log`.
+
+### No CPU temperatures?
+
+If the CPU row shows dashes while others have temperatures:
+
+1. Restart the PC, above all if PawnIO was only just installed.
+2. Install the [latest PawnIO](https://pawnio.eu) over the one you have.
+3. See if an anti-cheat or antivirus says that it blocked PawnIO.
+4. Still nothing? Report it as described above. The CPU may be too new for
+   LibreHardwareMonitor, which does the reading.
 
 ## Privacy
 
@@ -154,11 +195,12 @@ Thermal Eye has no accounts, analytics or tracking, and sends no sensor data any
 It connects to one service by itself: [GitHub](https://github.com), to check for and
 download updates, covered by the
 [GitHub privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
-Turn off **Check for updates** in Settings and it connects to nothing. **What's new**,
-**Get PawnIO** and PawnIO's optional download in setup only happen when you choose them.
+Turn off **Check for updates** in Settings and it connects to nothing. Setup gets PawnIO
+from GitHub as well, unless you untick it. Buttons such as **What's new** and **Get PawnIO**
+open a page in your browser, and only when you click them.
 
-Settings and the log stay on your PC. Diagnostics only leave it if you paste them
-somewhere yourself.
+Settings and the log stay on your PC. The details for a problem report only leave it if you
+paste them somewhere yourself.
 
 ## Code signing policy
 

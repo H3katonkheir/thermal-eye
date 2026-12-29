@@ -76,7 +76,9 @@ try {
 
     Remove-Item $app\opengl32.dll, $app\libgallium_wgl.dll
     Invoke-Setup $app\unins000.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
-    Wait-Until { -not (Test-Path $app) } 'The app folder is still there after uninstalling'
+    foreach ($folder in $app, "$env:LOCALAPPDATA\ThermalEye", "$env:APPDATA\ThermalEye") {
+        Wait-Until { -not (Test-Path $folder) } "$folder is still there after uninstalling"
+    }
     if (Get-ScheduledTask 'Thermal Eye Sensors' -ErrorAction Ignore) { throw 'The task is still there after uninstalling' }
     $startup = Get-Item HKCU:\Software\Microsoft\Windows\CurrentVersion\Run
     if ($startup.GetValue('Thermal Eye')) { throw 'The startup entry is still there after uninstalling' }

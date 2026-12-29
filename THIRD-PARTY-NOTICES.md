@@ -12,12 +12,13 @@ their source code is available at the links shown.
 | Component | Licence | Source |
 | --- | --- | --- |
 | LibreHardwareMonitorLib | MPL-2.0 | <https://github.com/LibreHardwareMonitor/LibreHardwareMonitor> |
+| PawnIO.Modules, inside LibreHardwareMonitorLib | LGPL-2.1 | <https://github.com/namazso/PawnIO.Modules/tree/0.1.6> |
 | DiskInfoToolkit | MPL-2.0 | <https://github.com/Blacktempel/DiskInfoToolkit> |
 | RAMSPDToolkit-NDD | MPL-2.0 | <https://github.com/Blacktempel/RAMSPDToolkit> |
 | BlackSharp.Core | MPL-2.0 | <https://github.com/Blacktempel/BlackSharp> |
 | HidSharp | Apache-2.0 | <https://software.seekye.com/hidsharp> |
 | Mono.Posix.NETStandard | MIT | <https://github.com/mono/mono> |
-| .NET libraries (System.Management and others) | MIT | <https://github.com/dotnet/runtime> |
+| .NET and its libraries | MIT, and the [.NET Library License](https://dotnet.microsoft.com/dotnet_library_license.htm) for the runtime | <https://github.com/dotnet/runtime> |
 
 ## Widget
 
@@ -32,5 +33,5 @@ and the Ubuntu Font Licence 1.0.
 
 ## Not included
 
-The PawnIO driver and the .NET runtime are installed separately and keep their own
-licences. The Windows fonts the widget uses are loaded from the system at runtime.
+The PawnIO driver is installed separately and keeps its own licence. The Windows fonts the
+widget uses are loaded from the system at runtime.

@@ -1,10 +1,53 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 (2026-12-30)
 
-- New look. Each row has larger numbers over a bar that fills as the part nears
-  its limit, in place of the ring. The window is narrower, and an opened CPU row
-  takes less than half the room it did.
+### Readings
+
+- Intel CPUs show the right temperatures. Their distance to the limit counted as
+  a temperature, which kept Avg near 50° whatever the CPU did. Their cores,
+  clocks and power are complete now too.
+- Older Ryzens show the dies and cores they have, and no longer read up to 27°
+  too warm where Tctl has that added for the fans.
+- Motherboard inputs without a name are listed, but don't count. One with nothing
+  connected could put a red 118° in the tray.
+- Many ASUS boards show more sensors, such as the chipset and VRM.
+- Graphics cards with several fans show the fastest one, instead of none.
+- Without the PawnIO driver, cores show only their usage. They used to read
+  0 MHz and 0 W as well.
+- The time your PC sleeps is empty in the history, so Max and Min no longer show
+  readings from before it as recent.
+
+### Reliability
+
+- The app opens on PCs without Microsoft's Visual C++ runtime. Before, it only
+  said that a file was missing.
+- When the sensor helper stops or hangs, a new one starts by itself. Until then,
+  current readings turn into dashes instead of keeping their last value. Max, Min
+  and the graph stay.
+- A device that can't be read loses only its own readings. Before, all of them
+  stopped.
+- A new graphics driver no longer leaves the card's readings frozen.
+- Memory use no longer grows by about 80 MB a day.
+
+### Messages and settings
+
+- An update that is ready no longer waits behind another message.
+- The messages about the PawnIO driver and admin access can be closed for good.
+  Settings keeps their button. Without admin access, that also ends the prompt at
+  every start.
+- A message says so when PawnIO is too old, or when no CPU temperature comes in.
+- **Report a problem** in Settings copies the details of your PC and opens a form
+  for them on GitHub. The details now include every sensor's limit and how the
+  cores are laid out, so that someone else can see what you see.
+- Setup offers a newer PawnIO when yours is too old, and uninstalling removes the
+  settings and the log as well.
+
+### New look
+
+- Each row has larger numbers over a bar that fills as the part nears its limit,
+  in place of the ring. The window is narrower, and an opened CPU row takes less
+  than half the room it did.
 - Every sensor is judged by its own limit, instead of one for each kind of part:
   what the hardware reports, what AMD gives for the model, or what is usual.
   Hard disks now warn from 50°, and RAM from 65° at the earliest. The README
@@ -13,12 +56,9 @@
   and its limit, or shows an icon in the compact view. Before, only the colour
   changed.
 - The tray shows a part that is too warm in place of the highest reading, which
-  can be of a part that is fine.
+  can be of a part that is fine. The motherboard only shows there when it is too
+  warm.
 - Each heading says whether its column is about now or the selected span.
-- When the sensor helper stops, current readings turn into dashes instead of
-  keeping their last value. Max, Min and the graph stay.
-- Without the PawnIO driver, cores show only their usage. They used to read
-  0 MHz and 0 W as well.
 - The graph gives temperatures and usage a scale each, so usage lines are no
   longer dashed. Temperatures run from 20° to 100°, or further when they have to,
   lines are named where they end, and a part's limit appears once the part comes
@@ -37,7 +77,6 @@
   to the tray.
 - Everything works from the keyboard and with screen readers such as Narrator.
 - Small text is easier to read, and small buttons are easier to hit.
-- **Copy details** includes the limit of each sensor and how often it was passed.
 - Fix: a setting changed right before minimising could be lost.
 
 ## v0.3.4 (2026-12-16)

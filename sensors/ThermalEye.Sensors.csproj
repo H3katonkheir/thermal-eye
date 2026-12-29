@@ -14,6 +14,9 @@
     <TieredPGO>false</TieredPGO>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
+    <!-- The helper runs elevated and takes only its command line. Harden the runtime
+         so it does not run startup-hook code supplied through the environment. -->
+    <StartupHookSupport>false</StartupHookSupport>
     <ApplicationIcon>../assets/icon.ico</ApplicationIcon>
     <Version>0.1.0</Version>
     <Product>Thermal Eye</Product>

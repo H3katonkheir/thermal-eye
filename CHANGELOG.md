@@ -2,6 +2,17 @@
 
 ## v0.4.0 (2026-12-30)
 
+### Power and saved readings
+
+- A **Power** row shows what your CPU and graphics card draw together, and what they
+  used today. Open it for each of them, and for the energy of the last 30 days. Drives,
+  fans, the screen and the rest of the PC have no sensor for it, so they are not in it.
+- The graph can show watts too, with **Power** next to **Usage**, down to a single core
+  on Ryzen CPUs.
+- Readings are saved on your PC, a line a minute for 90 days, so that you can look up
+  later what a part was doing. **Open folder** next to **Save readings** in Settings shows
+  the files, which open in any spreadsheet. The same row turns it off.
+
 ### Readings
 
 - Intel CPUs show the right temperatures. Their distance to the limit counted as
@@ -17,17 +28,6 @@
   0 MHz and 0 W as well.
 - The time your PC sleeps is empty in the history, so Max and Min no longer show
   readings from before it as recent.
-
-### Power and saved readings
-
-- A **Power** row shows what your CPU and graphics card draw together, and what they
-  used today. Open it for each of them, and for the energy of the last 30 days. Drives,
-  fans, the screen and the rest of the PC have no sensor for it, so they are not in it.
-- The graph can show watts too, with **Power** next to **Usage**, down to a single core
-  on Ryzen CPUs.
-- Readings are saved on your PC, a line a minute for 90 days, so that you can look up
-  later what a part was doing. **Open folder** next to **Save readings** in Settings shows
-  the files, which open in any spreadsheet. The same row turns it off.
 
 ### Reliability
 

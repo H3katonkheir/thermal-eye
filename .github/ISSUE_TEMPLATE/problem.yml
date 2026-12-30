@@ -1,0 +1,19 @@
+name: Report a problem
+description: Something is wrong, missing or unclear.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What goes wrong?
+      description: And what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details of your PC
+      description: >-
+        If you came here from Thermal Eye, they are copied already, so paste them here.
+        Otherwise open Settings (the gear icon) and click **Copy details**. They list your
+        hardware, its readings and recent log messages, without your username and PC name.
+      render: text

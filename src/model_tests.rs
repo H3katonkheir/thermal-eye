@@ -1,4 +1,5 @@
 use super::*;
+use crate::diagnostics::replay;
 use crate::topology::L3Domain;
 
 /// The sensor list reported by the machine this was built on.
@@ -216,6 +217,48 @@ fn nothing_is_current_while_the_helper_is_not_connected() {
 }
 
 #[test]
+fn time_without_readings_counts_as_time() {
+    let mut monitor = monitor();
+    let start = Instant::now();
+    let read = |monitor: &mut Monitor, seconds: u64, celsius: f32| {
+        let values: Vec<_> = sensor_ids().iter().map(|_| Some(celsius)).collect();
+        monitor.apply_values(&values, start + std::time::Duration::from_secs(seconds));
+    };
+    // A minute of heat, eight hours of sleep, and cool again.
+    (0..60).for_each(|second| read(&mut monitor, second, 90.0));
+    read(&mut monitor, 8 * 3600, 40.0);
+    let high = component(&monitor, "cpu").high;
+    assert_eq!(monitor.stats(high, 300).high, Some(40.0), "that was last night");
+    assert_eq!(monitor.stats(high, 6 * 3600).high, Some(40.0));
+    assert_eq!(monitor.stats(high, 24 * 3600).high, Some(90.0));
+
+    // A helper that takes its time has missed nothing.
+    monitor.history.clear();
+    (0..20).for_each(|sample| read(&mut monitor, 8 * 3600 + 5 * sample, 50.0));
+    let points = monitor.history.series(high).points(60, 60, false);
+    assert_eq!(points.iter().filter(|point| !point.is_nan()).count(), 21);
+}
+
+#[test]
+fn a_cpu_without_any_temperature_is_noticed_after_a_while() {
+    let mut monitor = monitor();
+    monitor.link = Link::Connected { elevated: true };
+    (0..BLANK - 1).for_each(|_| sample(&mut monitor, &[(TCTL, 0.0), (NVME, 40.0)]));
+    assert!(!monitor.cpu_stays_blank(), "it can take a moment");
+    sample(&mut monitor, &[(NVME, 40.0)]);
+    assert!(monitor.cpu_stays_blank());
+
+    monitor.pawnio = PawnIo::Missing;
+    assert!(!monitor.cpu_stays_blank(), "that says enough");
+    monitor.pawnio = PawnIo::Installed;
+    monitor.link = Link::Connected { elevated: false };
+    assert!(!monitor.cpu_stays_blank(), "so does that");
+    monitor.link = Link::Connected { elevated: true };
+    sample(&mut monitor, &[(CCD1, 40.0)]);
+    assert!(!monitor.cpu_stays_blank());
+}
+
+#[test]
 fn closeness_puts_every_warning_in_the_same_place() {
     for limit in [Limit::new(84.0, 89.0), Limit::typical(50.0, 60.0), ten_below(100.0)] {
         assert_eq!((limit.closeness(20.0), limit.closeness(limit.warn), limit.closeness(limit.max)), (0.0, Limit::WARNING, 1.0));
@@ -401,22 +444,165 @@ fn intel_cores_carry_their_temperature_and_only_the_package_keeps_a_row() {
     assert_eq!(limit(&monitor, "cpu", "CPU Package"), Limit::new(90.0, 100.0));
 }
 
+const RYZEN_5_3600: &str = include_str!("../tests/reports/ryzen-5-3600.txt");
+const RYZEN_9_3900X: &str = include_str!("../tests/reports/ryzen-9-3900x.txt");
+const RYZEN_7_2700X: &str = include_str!("../tests/reports/ryzen-7-2700x.txt");
+
+/// Name, note, temperature and number of cores of each die.
+fn dies(monitor: &Monitor) -> Vec<(&str, &str, Option<f32>, usize)> {
+    let dies = component(monitor, "cpu").dies.iter();
+    dies.map(|Die { row, note, cores }| {
+        (row.label.as_str(), note.as_deref().unwrap_or(""), row.temp.and_then(|temp| monitor.latest(temp)), cores.len())
+    })
+    .collect()
+}
+
+/// The names of a component's rows, apart from its dies and cores.
+fn rows<'m>(monitor: &'m Monitor, key: &str) -> Vec<&'m str> {
+    component(monitor, key).rows.iter().map(|row| row.label.as_str()).collect()
+}
+
+/// Hottest, coolest and average.
+fn figures(monitor: &Monitor, key: &str) -> [Option<f32>; 3] {
+    let component = component(monitor, key);
+    [component.high, component.low, component.avg].map(|id| monitor.latest(id))
+}
+
 #[test]
-fn a_two_fan_graphics_card_still_shows_its_fan() {
-    let sensors: Vec<(String, String, f32)> = [
-        ("GPU Core", "Temperature", 55.0),
-        ("GPU Core", "Load", 30.0),
-        ("GPU Core", "Clock", 2500.0),
-        ("GPU Fan 1", "Fan", 1400.0),
-        ("GPU Fan 2", "Fan", 1390.0),
-    ]
-    .iter()
-    .map(|(n, k, v)| (n.to_string(), k.to_string(), *v))
-    .collect();
-    let monitor = one_pc("GpuNvidia", "/gpu-nvidia/0", "NVIDIA GeForce RTX 4070", Topology::default(), &sensors);
-    let gpu = component(&monitor, "gpu0");
-    assert!(
-        gpu.extras.iter().any(|e| matches!(e, Extra::Reading { label, .. } if label == "Fan")),
-        "a multi-fan card still shows a fan reading",
-    );
+fn older_ryzens_have_two_caches_on_a_die() {
+    let monitor = replay(RYZEN_5_3600);
+    assert_eq!(dies(&monitor), [("CCD1", "2 × 16 MB L3", Some(55.5), 6)]);
+    assert_eq!(figures(&monitor, "cpu"), [Some(62.25), Some(55.5), Some(55.5)]);
+
+    let monitor = replay(RYZEN_9_3900X);
+    let expected = [("CCD1", "2 × 16 MB L3", Some(61.25), 6), ("CCD2", "2 × 16 MB L3", Some(55.75), 6)];
+    assert_eq!(dies(&monitor), expected);
+    assert_eq!(figures(&monitor, "cpu"), [Some(68.0), Some(55.75), Some(58.5)]);
+    let usage = component(&monitor, "cpu").dies.iter().map(|die| monitor.latest(die.row.usage.unwrap()));
+    assert_eq!(usage.collect::<Vec<_>>(), [Some(60.5), Some(20.5)], "each has its own cores");
+}
+
+#[test]
+fn cores_without_a_die_sensor_go_by_their_cache() {
+    let monitor = replay(RYZEN_7_2700X);
+    assert_eq!(dies(&monitor), [("CCX1", "8 MB L3", None, 4), ("CCX2", "8 MB L3", None, 4)]);
+}
+
+#[test]
+fn tctl_does_not_count_when_it_is_only_tdie_with_an_offset() {
+    let monitor = replay(RYZEN_7_2700X);
+    assert_eq!(rows(&monitor, "cpu"), ["Tctl", "Tdie"]);
+    assert_eq!(figures(&monitor, "cpu"), [Some(62.0); 3]);
+    assert_eq!(limit(&monitor, "cpu", "Tdie"), Limit::new(75.0, 85.0));
+    assert_eq!(component(&monitor, "cpu").probes.len(), 1);
+}
+
+/// Cores of two threads on caches of these sizes in MB, all with as many cores.
+fn caches(cores: usize, sizes: &[u32]) -> Topology {
+    let each = cores * 2 / sizes.len();
+    let cache = |(index, &size_mb)| L3Domain { processors: (index * each..(index + 1) * each).collect(), size_mb };
+    Topology {
+        cores: (0..cores).map(|core| vec![core * 2, core * 2 + 1]).collect(),
+        l3: sizes.iter().enumerate().map(cache).collect(),
+    }
+}
+
+/// An AMD processor with these temperature sensors, reading 41, 42, …
+fn ryzen(name: &str, cores: usize, l3: &[u32], temperatures: &[&str]) -> Monitor {
+    let loads = (0..cores * 2).map(|n| (format!("CPU Core #{} Thread #{}", n / 2 + 1, n % 2 + 1), "Load".to_owned(), 10.0));
+    let temperatures = temperatures.iter().zip(41..).map(|(name, celsius)| (name.to_string(), "Temperature".to_owned(), celsius as f32));
+    one_pc("Cpu", "/amdcpu/0", name, caches(cores, l3), &loads.chain(temperatures).collect::<Vec<_>>())
+}
+
+#[test]
+fn a_die_keeps_the_number_of_its_sensor() {
+    // Some have room for a second die, and the only one in that place.
+    let monitor = ryzen("AMD Ryzen 5 5600X", 6, &[32], &["Core (Tctl/Tdie)", "CCD2 (Tdie)"]);
+    assert_eq!(dies(&monitor), [("CCD2", "32 MB L3", Some(42.0), 6)]);
+    let monitor = ryzen("AMD Ryzen 9 9900X3D", 12, &[96, 32], &["Core (Tctl/Tdie)", "CCD1 (Tdie)", "CCD3 (Tdie)"]);
+    assert_eq!(dies(&monitor), [("CCD1", "96 MB L3 · V-Cache", Some(42.0), 6), ("CCD3", "32 MB L3", Some(43.0), 6)]);
+}
+
+#[test]
+fn dies_that_do_not_match_the_caches_are_listed_apart_from_the_cores() {
+    for (l3, note) in [(&[16, 16, 8][..], "16 + 16 + 8 MB L3"), (&[16], "16 MB L3")] {
+        let monitor = ryzen("AMD Ryzen 9 9999", 12, l3, &["Core (Tctl/Tdie)", "CCD1 (Tdie)", "CCD2 (Tdie)"]);
+        assert_eq!(dies(&monitor), [("Cores", note, None, 12)]);
+        assert_eq!(rows(&monitor, "cpu"), ["Tctl", "CCD1", "CCD2"]);
+        assert_eq!(figures(&monitor, "cpu"), [Some(43.0), Some(41.0), Some(42.5)]);
+    }
+}
+
+#[test]
+fn some_ryzens_have_a_sensor_in_each_core() {
+    let monitor = ryzen("AMD Ryzen 5 3400G", 4, &[4], &["Core (Tctl/Tdie)", "Core #1", "Core #2", "Core #4", "GFX"]);
+    let cores = component(&monitor, "cpu").dies[0].cores.iter();
+    let temps: Vec<_> = cores.map(|core| core.temp.and_then(|temp| monitor.latest(temp))).collect();
+    assert_eq!(temps, [Some(42.0), Some(43.0), None, Some(44.0)], "each its own");
+    assert_eq!(rows(&monitor, "cpu"), ["Tctl", "GFX"]);
+    assert_eq!(figures(&monitor, "cpu"), [Some(44.0), Some(41.0), Some(43.0)]);
+}
+
+#[test]
+fn a_cpu_sensor_it_does_not_know_is_listed_but_does_not_count() {
+    let monitor = replay(RYZEN_5_3600);
+    assert_eq!(rows(&monitor, "cpu"), ["Tctl", "SoC"]);
+    let cpu = component(&monitor, "cpu");
+    let counted: Vec<_> = cpu.probes.iter().map(|probe| probe.name.as_str()).collect();
+    assert_eq!(counted, ["CCD1", "Tctl"]);
+}
+
+#[test]
+fn only_sensors_of_the_board_itself_count_for_system() {
+    // One whose sensors the library has no names for, and an input with nothing connected.
+    let monitor = replay(RYZEN_5_3600);
+    assert_eq!(figures(&monitor, "system"), [None; 3]);
+    assert!(rows(&monitor, "system").contains(&"Temperature 3"));
+
+    let monitor = replay(RYZEN_9_3900X);
+    let counted: Vec<_> = component(&monitor, "system").probes.iter().map(|probe| probe.name.as_str()).collect();
+    assert_eq!(counted, ["System 1", "PCIe x16", "VRM MOS", "PCH", "PCIe x8", "System 2"]);
+    assert_eq!(figures(&monitor, "system"), [Some(63.0), Some(37.0), Some(290.0 / 6.0)]);
+}
+
+#[test]
+fn an_asus_board_has_its_sensors_on_a_chip_of_its_own() {
+    let monitor = replay(RYZEN_7_2700X);
+    assert_eq!(rows(&monitor, "system"), ["Chipset", "CPU", "Motherboard", "VRM", "VRM"]);
+    assert_eq!(figures(&monitor, "system"), [Some(54.0), Some(36.0), Some(47.0)]);
+}
+
+#[test]
+fn board_sensors_are_told_apart_by_name() {
+    // As the library has them, in SuperIOHardware.cs.
+    for part in [
+        "Motherboard", "System", "System 1", "Chipset", "PCH", "PCH TS10", "PCH Chip", "Northbridge", "Southbridge", "VRM", "VRM MOS",
+        "Core VRM", "VREG", "MOS", "VSoC MOS", "Core SoC", "PCIe x16", "PCIe 2", "PCI-E", "M2 1", "M.2", "EC",
+    ] {
+        assert!(is_board_part(part), "{part}");
+    }
+    for other in [
+        "CPU", "CPU Core", "CPU Package", "CPU Socket", "CPU socket", "CPU (PECI)", "CPUTIN", "MOS CPU", "PCH CPU", "PCH Chip CPU Max",
+        "Temperature 1", "Temperature 03", "Auxiliary", "AUX 0", "Auxiliary Index 2", "External 1", "Thermistor Sensor", "T-Sensor", "TSENSOR",
+        "T1", "Virtual", "Probe", "Unknown Temperature 1", "PECI 0 Calibrated", "SMBus 0", "Agent 0 DIMM 1", "Device 0", "EC_TEMP1", "Unused 0",
+    ] {
+        assert!(!is_board_part(other), "{other}");
+    }
+}
+
+#[test]
+fn a_graphics_card_shows_its_fastest_fan() {
+    let fan = |monitor: &Monitor| {
+        component(monitor, "gpu0").extras.iter().find_map(|extra| match extra {
+            Extra::Reading { label, series, .. } if label == "Fan" => monitor.latest(*series),
+            _ => None,
+        })
+    };
+    // The first of three stands still.
+    assert_eq!(fan(&replay(RYZEN_9_3900X)), Some(1425.0));
+    assert_eq!(fan(&replay(RYZEN_5_3600)), Some(1240.0));
+    // What the library calls the fan of some cards.
+    let sensors = [("GPU Core", "Temperature", 55.0), ("GPU", "Fan", 900.0)].map(|(name, kind, value)| (name.into(), kind.into(), value));
+    let monitor = one_pc("GpuNvidia", "/gpu-nvidia/0", "NVIDIA GeForce GTX 970", Topology::default(), &sensors);
+    assert_eq!(fan(&monitor), Some(900.0));
 }

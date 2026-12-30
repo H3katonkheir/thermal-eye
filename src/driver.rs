@@ -6,12 +6,35 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_ANY, RRF_RT_REG_SZ, RegGetValueW};
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, h, w};
 
 pub const DOWNLOAD_PAGE: &str = "https://pawnio.eu";
 
-/// Whether PawnIO is there.
-pub fn is_installed() -> bool {
+/// What the registry says about PawnIO.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PawnIo {
+    Missing,
+    /// Too old for the sensor library, whose own app asks for a newer one as well.
+    Outdated,
+    Installed,
+}
+
+impl PawnIo {
+    pub fn find() -> Self {
+        Self::judge(is_installed(), pawnio_version().as_deref())
+    }
+
+    fn judge(installed: bool, version: Option<&str>) -> Self {
+        let major = version.and_then(|version| version.split('.').next()?.parse::<u32>().ok());
+        match major {
+            _ if !installed => Self::Missing,
+            Some(..2) => Self::Outdated,
+            _ => Self::Installed,
+        }
+    }
+}
+
+fn is_installed() -> bool {
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -24,6 +47,10 @@ pub fn is_installed() -> bool {
         )
     };
     status == ERROR_SUCCESS
+}
+
+pub fn pawnio_version() -> Option<String> {
+    read_text(h!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"), w!("DisplayVersion"))
 }
 
 /// Notices a new graphics driver. The helper goes on asking the old one, which leaves the
@@ -95,6 +122,16 @@ fn read_text(key: &HSTRING, value: PCWSTR) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pawnio_from_before_2_0_is_too_old() {
+        assert_eq!(PawnIo::judge(false, None), PawnIo::Missing);
+        assert_eq!(PawnIo::judge(false, Some("2.2.0")), PawnIo::Missing, "removed, with its entry left behind");
+        assert_eq!(PawnIo::judge(true, Some("1.3.2")), PawnIo::Outdated);
+        for version in [Some("2.0.0"), Some("2.2.0.0"), Some("10.1"), Some("unknown"), None] {
+            assert_eq!(PawnIo::judge(true, version), PawnIo::Installed, "{version:?}");
+        }
+    }
 
     #[test]
     fn a_new_graphics_driver_is_noticed_once_it_has_settled() {

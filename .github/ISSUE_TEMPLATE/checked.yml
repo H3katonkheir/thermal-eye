@@ -1,0 +1,32 @@
+name: Report how it does on your PC
+description: Right or wrong, so that others know what to expect on a PC like yours.
+title: "Checked on: "
+body:
+  - type: textarea
+    id: compared
+    attributes:
+      label: Do the temperatures match another program?
+      description: >-
+        Compare at least the CPU and the graphics card, at the same moment, with a program of
+        the maker, such as Ryzen Master, Intel XTU, AMD Software or the NVIDIA app.
+      placeholder: |
+        CPU: 52° here and 51° in Ryzen Master
+        Graphics card: 38° in both
+    validations:
+      required: true
+  - type: textarea
+    id: rest
+    attributes:
+      label: Is anything missing, wrong or unclear?
+      description: After a few days, also think of sleep, games and restarts.
+  - type: textarea
+    id: details
+    attributes:
+      label: Details of your PC
+      description: >-
+        In Thermal Eye, open Settings (the gear icon) and click **Copy details**, then paste
+        them here. They list your hardware, its readings and recent log messages, without
+        your username and PC name.
+      render: text
+    validations:
+      required: true

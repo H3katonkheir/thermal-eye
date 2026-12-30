@@ -6,6 +6,7 @@ const CPU_TCTL: &str = "/amdcpu/0/temperature/2";
 const GPU_HOT_SPOT: &str = "/gpu-amd/5/temperature/7";
 const DRIVE: &str = "/nvme/3/temperature/0";
 const HARD_DISK: &str = "/hdd/1/temperature/0";
+const VRM: &str = "/lpc/it8696e/0/temperature/4";
 
 fn settings() -> Settings {
     Settings { enabled: true, fahrenheit: false, hidden: Vec::new(), hide_taskbar_button: true }
@@ -46,6 +47,21 @@ fn a_part_past_its_warning_comes_before_a_warmer_one_that_is_fine() {
     let shown = reading(&monitor, &settings());
     assert_eq!(shown.face, Some(("62".to_owned(), Heat::Critical.color())));
     assert_eq!(shown.tip, "Thermal Eye\nGPU 80°\nStorage 62°, limit about 60°");
+}
+
+#[test]
+fn the_motherboard_only_comes_up_when_it_is_too_warm() {
+    let mut monitor = monitor(&[(DRIVE, 41.0), (VRM, 63.0)]);
+    let shown = reading(&monitor, &settings());
+    assert_eq!(shown.face, Some(("41".to_owned(), Heat::Normal.color())));
+    assert_eq!(shown.tip, "Thermal Eye\nStorage 41°\nSystem 63°");
+
+    let alone = Settings { hidden: vec!["storage".into()], ..settings() };
+    assert_eq!(reading(&monitor, &alone).face.unwrap().0, "63", "better than nothing");
+
+    let hot = sample(&[(DRIVE, 41.0), (VRM, 95.0)]);
+    (0..10).for_each(|_| monitor.ingest(&hot));
+    assert_eq!(reading(&monitor, &settings()).face, Some(("95".to_owned(), Heat::Critical.color())));
 }
 
 #[test]

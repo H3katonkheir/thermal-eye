@@ -4,6 +4,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// What `Config::dismissed` calls the notices.
+pub const NO_ACCESS: &str = "no access";
+pub const NO_DRIVER: &str = "no driver";
+pub const NO_CPU_TEMPERATURE: &str = "no cpu temperature";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Metrics {
@@ -72,6 +77,8 @@ pub struct Config {
     pub start_minimized: bool,
     /// Look for new versions at launch and once a day.
     pub check_updates: bool,
+    /// Notices about the sensors that were closed for good.
+    pub dismissed: Vec<String>,
     /// The version last run, so the first run after an update can say so.
     pub seen_version: Option<String>,
     pub position: Option<[f32; 2]>,
@@ -103,6 +110,7 @@ impl Default for Config {
             tray_explained: false,
             start_minimized: false,
             check_updates: true,
+            dismissed: Vec::new(),
             seen_version: None,
             position: None,
             moved: None,
@@ -111,6 +119,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Whether to ask for administrator access when there is no other way to get it.
+    /// Closing the notice about that means doing without.
+    pub fn asks_for_access(&self) -> bool {
+        !contains(&self.dismissed, NO_ACCESS)
+    }
+
     fn path() -> Option<PathBuf> {
         if let Some(path) = std::env::var_os("THERMAL_EYE_CONFIG") {
             return Some(path.into());

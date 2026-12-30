@@ -25,6 +25,8 @@ use crate::manifest::{self, Manifest};
 use crate::model::{Monitor, UpdateState};
 
 const REPOSITORY: &str = "https://github.com/H3katonkheir/thermal-eye";
+pub const HELP_PAGE: &str = "https://github.com/H3katonkheir/thermal-eye#no-cpu-temperatures";
+pub const REPORT_PAGE: &str = "https://github.com/H3katonkheir/thermal-eye/issues/new?template=problem.yml";
 /// Leaves time for the network to come up after signing in.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);

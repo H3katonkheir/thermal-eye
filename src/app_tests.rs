@@ -16,6 +16,14 @@ const SCHEMA: &[u8] = include_bytes!("../tests/fixtures/schema.json");
 const WIDTH: f32 = 524.0;
 const COMPACT_WIDTH: f32 = 298.0;
 const LIVE: u32 = 1;
+/// Every temperature sensor of the CPU, as they read while the driver is blocked.
+const NO_CPU: [(&str, f32); 5] = [
+    ("/amdcpu/0/temperature/2", 0.0),
+    ("/amdcpu/0/temperature/3", 0.0),
+    ("/amdcpu/0/temperature/4", 0.0),
+    ("/amdcpu/0/temperature/5", 0.0),
+    ("/amdcpu/0/temperature/6", 0.0),
+];
 
 /// Which of Hot, Max, Cool and Min to show.
 fn shown(hot: bool, max: bool, cool: bool, min: bool) -> config::Columns {
@@ -235,8 +243,8 @@ impl Harness {
 
     /// The middle of the temperature strip of the row with this name.
     fn strip(&self, name: &str) -> Pos2 {
-        let title = self.find(name).center().y;
-        pos2(Grid::new(&self.app.config).strip.center(), title + FULL.strips_y - FULL.baseline + 5.0)
+        let (title, grid) = (self.find(name).center().y, Grid::new(&self.app.config));
+        pos2(grid.strip.center(), title + grid.size.strips_y - grid.size.baseline + 5.0)
     }
 
     /// The middle of the graph's plot, above the tip if that shows.
@@ -446,7 +454,7 @@ fn a_screen_reader_finds_the_readings_and_what_can_be_pressed() {
     }
 
     widget.open_settings();
-    for words in ["Sensor access: Limited: not running as administrator", "Columns Avg always shows", "Start with Windows"] {
+    for words in ["Sensor access Limited: not running as administrator", "Columns Avg always shows", "Start with Windows"] {
         assert!(finds(&widget, words), "{words:?} is not among {:?}", widget.spoken);
     }
     let pressable = [Role::Button, Role::CheckBox, Role::RadioButton, Role::Switch];
@@ -629,6 +637,16 @@ fn the_limits_only_appear_over_the_strip_and_beside_it() {
     widget.hover(strip);
     let tooltip = widget.drawn.iter().find(|(text, _)| text.contains("Warning from")).expect("no tooltip").1;
     assert!(tooltip.top() > strip.y && tooltip.top() - strip.y < 40.0, "the tooltip is at {tooltip:?}, the strip at {strip:?}");
+}
+
+#[test]
+fn the_limits_fit_the_narrowest_window() {
+    let columns = shown(false, false, false, false);
+    let mut widget = Harness::new(Config { compact: true, columns, ..Config::default() });
+    // A typical limit takes the most words.
+    widget.hover(widget.strip("Storage"));
+    let help = widget.drawn.iter().find(|(text, _)| text.contains("as is usual for")).expect("no tooltip").1;
+    assert!(help.right() < widget.width(), "cut off at {help:?}");
 }
 
 #[test]
@@ -1131,7 +1149,7 @@ fn settings_take_over_the_window_until_done() {
 fn the_window_fits_the_settings() {
     let mut widget = Harness::new(Config::default());
     widget.open_settings();
-    let last = widget.find("Diagnostics").bottom();
+    let last = widget.find("Report a problem").bottom();
     assert!((last..last + 30.0).contains(&widget.height()), "the last setting ends at {last} of {}", widget.height());
 }
 
@@ -1297,6 +1315,16 @@ fn copy_details_puts_the_report_on_the_clipboard() {
     assert_eq!(widget.copied.len(), 1);
     assert!(widget.copied[0].contains("AMD Ryzen 9 9950X3D"));
     assert!(widget.shows("Copied, ready to paste"));
+    assert!(widget.inbox.try_recv().is_err());
+}
+
+#[test]
+fn reporting_a_problem_opens_the_form_with_the_details_ready_to_paste() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    widget.click_text("Open GitHub");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::OpenReportPage)));
+    assert!(widget.copied[0].contains("AMD Ryzen 9 9950X3D"));
 }
 
 #[test]
@@ -1305,7 +1333,7 @@ fn sensor_access_heads_the_settings() {
     widget.open_settings();
     assert!(widget.shows("Full access"));
     let access = widget.find("Sensor access").top();
-    for other in ["Temperature unit", "Components", "Columns", "Start with Windows", "Check for updates", "Diagnostics"] {
+    for other in ["Temperature unit", "Components", "Columns", "Start with Windows", "Check for updates", "Report a problem"] {
         assert!(access < widget.find(other).top(), "Sensor access should come before {other}");
     }
 }
@@ -1322,26 +1350,72 @@ fn bare_monitor(link: Link) -> Monitor {
 fn a_missing_driver_offers_the_download_page() {
     let mut widget = Harness::new(Config::default());
     let healthy = widget.height();
-    widget.after(|monitor| monitor.driver_missing = true);
+    widget.after(|monitor| monitor.pawnio = PawnIo::Missing);
     assert_eq!(widget.height(), healthy + NOTICE_H, "the notice takes a row");
     widget.click_text("Get PawnIO");
     assert!(matches!(widget.inbox.try_recv(), Ok(Command::OpenDriverPage)));
+    assert!(widget.shows("Get PawnIO"), "opening the page installs nothing");
 }
 
 #[test]
-fn limited_access_offers_a_way_to_elevate_before_anything_else() {
+fn an_update_shows_along_with_what_is_wrong() {
     let mut widget = Harness::new(Config { seen_version: Some("0.0.1".into()), ..Config::default() });
     widget.after(|monitor| {
         monitor.link = Link::Connected { elevated: false };
-        monitor.driver_missing = true;
+        monitor.pawnio = PawnIo::Missing;
         monitor.update = UpdateState::Ready("9.9.9".into());
     });
-    for other in ["Get PawnIO", "Install", "What's new"] {
+    for other in ["Get PawnIO", "What's new"] {
         assert!(!widget.shows(other), "{other} can wait");
     }
+    assert!(widget.find("Grant access").bottom() < widget.find("Install").top());
+    widget.click_text("Install");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::InstallUpdate)));
     widget.click_text("Grant access");
     assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
     assert!(widget.app.just_updated, "still waiting to be seen");
+}
+
+#[test]
+fn what_someone_can_live_without_is_only_said_until_they_close_it() {
+    let lacking: [Situation; 4] = [
+        ("Grant access", |m| m.link = Link::Connected { elevated: false }),
+        ("Get PawnIO", |m| m.pawnio = PawnIo::Missing),
+        ("Get PawnIO", |m| m.pawnio = PawnIo::Outdated),
+        ("What helps", |m| (0..30).for_each(|_| m.ingest(&sample_with(45.0, &NO_CPU)))),
+    ];
+    for (action, set_up) in lacking {
+        let mut widget = Harness::new(Config::default());
+        widget.after(set_up);
+        let with_notice = widget.height();
+        assert!(widget.shows(action));
+        widget.click(widget.all(&icon::CLOSE.to_string())[1].center());
+        assert!(widget.inbox.try_recv().is_err());
+        assert_eq!(widget.height(), with_notice - NOTICE_H, "{action} is gone");
+
+        // It stays gone after a restart, and the settings still offer it.
+        let mut widget = Harness::new(widget.app.config.clone());
+        widget.after(set_up);
+        assert!(!widget.shows(action));
+        widget.open_settings();
+        assert!(widget.shows_part("Limited"));
+        widget.click_text(action);
+        assert!(widget.inbox.try_recv().is_ok());
+    }
+}
+
+#[test]
+fn closing_the_notice_about_access_means_no_more_prompts_until_asked_for() {
+    let mut widget = Harness::new(Config::default());
+    assert!(widget.app.config.asks_for_access());
+    widget.after(|monitor| monitor.link = Link::Connected { elevated: false });
+    widget.click(widget.all(&icon::CLOSE.to_string())[1].center());
+    assert!(!widget.app.config.asks_for_access());
+
+    widget.open_settings();
+    widget.click_text("Grant access");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
+    assert!(widget.app.config.asks_for_access());
 }
 
 #[test]
@@ -1353,40 +1427,81 @@ fn a_ready_update_is_offered_and_installs_on_click() {
 }
 
 #[test]
-fn notices_use_the_short_wording_in_the_compact_view() {
-    let mut monitor = bare_monitor(Link::Connected { elevated: false });
-    let text = |monitor: &Monitor, compact| current_notice(monitor, compact).map(|notice| notice.text);
-    assert_eq!(text(&monitor, true).as_deref(), Some("Some sensors need admin access"));
-    assert_eq!(text(&monitor, false).as_deref(), Some("CPU, RAM and board temperatures need admin access"));
+fn every_message_is_said_in_words_that_fit() {
+    let messages: [Situation; 9] = [
+        ("starting", |m| m.link = Link::Starting),
+        ("asking", |m| m.link = Link::AwaitingConsent),
+        ("stuck", |m| m.link = Link::Lost("The sensor helper stopped responding".into())),
+        ("no admin", |m| m.link = Link::Connected { elevated: false }),
+        ("no driver", |m| m.pawnio = PawnIo::Missing),
+        ("old driver", |m| m.pawnio = PawnIo::Outdated),
+        ("no CPU temperature", |m| (0..30).for_each(|_| m.ingest(&sample_with(45.0, &NO_CPU)))),
+        ("update", |m| m.update = UpdateState::Ready("10.10.10".into())),
+        ("installing", |m| m.update = UpdateState::Installing("10.10.10".into())),
+    ];
+    for (hot, max, cool, min) in COLUMN_SETS {
+        for compact in [false, true] {
+            for (message, set_up) in messages {
+                let columns = shown(hot, max, cool, min);
+                let mut widget =
+                    Harness::new(Config { compact, columns, seen_version: Some("0.0.1".into()), ..Config::default() });
+                widget.after(set_up);
+                let monitor = widget.monitor.lock().unwrap();
+                for notice in [sensor_notice(&monitor), update_notice(&monitor, true)].into_iter().flatten() {
+                    let whole = notice.wordings.iter().any(|wording| widget.shows(wording));
+                    assert!(whole, "{message}, compact {compact}, columns {hot} {max} {cool} {min}: {:?}", notice.wordings);
+                }
+            }
+        }
+    }
+}
 
-    monitor.ingest(SCHEMA);
-    monitor.link = Link::Connected { elevated: true };
-    monitor.update = UpdateState::Ready("9.9.9".into());
-    assert_eq!(text(&monitor, true).as_deref(), Some("Update 9.9.9 ready"));
-    assert_eq!(text(&monitor, false).as_deref(), Some("Version 9.9.9 is ready to install"));
+#[test]
+fn a_message_in_short_is_said_in_full_when_pointed_at() {
+    let mut widget = Harness::new(Config { compact: true, ..Config::default() });
+    widget.after(|monitor| monitor.link = Link::Connected { elevated: false });
+    let full = "CPU, RAM and board temperatures need admin access";
+    assert!(!widget.shows(full));
+    widget.hover(widget.find("Needs admin access").center());
+    assert!(widget.find(full).right() < widget.width(), "cut off at {:?}", widget.find(full));
+}
+
+#[test]
+fn the_button_that_closes_a_message_says_for_how_long() {
+    let messages: [Situation; 3] = [
+        ("Don't ask again", |m| m.link = Link::Connected { elevated: false }),
+        ("Don't show again", |m| m.pawnio = PawnIo::Missing),
+        ("Dismiss", |_| {}),
+    ];
+    for (words, set_up) in messages {
+        let mut widget = Harness::new(Config { seen_version: Some("0.0.1".into()), ..Config::default() });
+        widget.ctx.enable_accesskit();
+        widget.after(set_up);
+        assert!(widget.spoken.iter().any(|(_, role, spoken)| *role == Role::Button && spoken == words), "{words}");
+    }
 }
 
 #[test]
 fn a_healthy_link_says_it_is_reading_until_sensors_arrive() {
     let mut monitor = bare_monitor(Link::Connected { elevated: true });
-    let notice = current_notice(&monitor, false).unwrap();
-    assert!(notice.text == "Reading sensors…" && notice.action.is_none());
+    let notice = sensor_notice(&monitor).unwrap();
+    assert!(notice.wordings == ["Reading sensors…"] && notice.action.is_none());
 
     monitor.ingest(SCHEMA);
     monitor.link = Link::Connected { elevated: true };
-    assert!(current_notice(&monitor, false).is_none());
+    assert!(sensor_notice(&monitor).is_none());
 }
 
 #[test]
 fn a_lost_helper_shows_its_reason_and_offers_to_reconnect() {
-    let notice = current_notice(&bare_monitor(Link::Lost("The helper stopped".into())), true).unwrap();
-    assert_eq!(notice.text, "The helper stopped");
+    let notice = sensor_notice(&bare_monitor(Link::Lost("The helper stopped".into()))).unwrap();
+    assert_eq!(notice.wordings[0], "The helper stopped");
     assert!(matches!(notice.action, Some(("Reconnect", Command::Connect))));
 }
 
 #[test]
 fn only_what_is_wrong_looks_like_a_problem() {
-    let problem = |link: Link| current_notice(&bare_monitor(link), false).unwrap().problem;
+    let problem = |link: Link| sensor_notice(&bare_monitor(link)).unwrap().problem;
     assert!(problem(Link::Lost("The helper stopped".into())) && problem(Link::Connected { elevated: false }));
     assert!(!problem(Link::Starting) && !problem(Link::AwaitingConsent) && !problem(Link::Connected { elevated: true }));
 }
@@ -1469,11 +1584,15 @@ type Situation = (&'static str, fn(&mut Monitor));
 
 #[test]
 fn every_layout_fits_its_text() {
-    let situations: [Situation; 5] = [
+    let situations: [Situation; 6] = [
         ("healthy", |_| {}),
         ("no admin", |m| m.link = Link::Connected { elevated: false }),
-        ("no driver", |m| m.driver_missing = true),
-        ("update", |m| m.update = UpdateState::Ready("10.10.10".into())),
+        ("no driver", |m| m.pawnio = PawnIo::Missing),
+        ("old driver", |m| m.pawnio = PawnIo::Outdated),
+        ("no CPU temperature, and an update", |m| {
+            (0..30).for_each(|_| m.ingest(&sample_with(45.0, &NO_CPU)));
+            m.update = UpdateState::Ready("10.10.10".into());
+        }),
         // Everything at its widest: three digits, warnings and limits.
         ("very hot", |m| lasting(m, &sample(120.0))),
     ];

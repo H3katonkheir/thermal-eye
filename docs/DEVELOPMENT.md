@@ -18,7 +18,7 @@ with limited sensors.
 Every push is also built and tested by [GitHub Actions](../.github/workflows/build.yml),
 which keeps the installer as a downloadable artifact. It then
 [updates the latest release](../.github/try-installer.ps1) with it, waits for readings,
-crashes and hangs the helper to see it replaced, and uninstalls.
+crashes and hangs the helper to see it replaced, and uninstalls to see that nothing stays.
 
 ## Layout
 
@@ -36,7 +36,7 @@ crashes and hangs the helper to see it replaced, and uninstalls.
 | `src/bridge.rs` | Keeps the helper running, reads its pipe |
 | `src/launcher.rs` | Starts the helper when it runs as administrator |
 | `src/autostart.rs` | The scheduled task and Start with Windows |
-| `src/driver.rs` | Checks for the PawnIO driver and a new graphics driver |
+| `src/driver.rs` | Checks for PawnIO, its version, and a new graphics driver |
 | `src/update.rs` | Finds, downloads and starts updates |
 | `src/manifest.rs` | The signed description of a release |
 | `src/logfile.rs` | The log, and removing personal details from it |
@@ -45,6 +45,7 @@ crashes and hangs the helper to see it replaced, and uninstalls.
 | `sensors/` | C# helper around LibreHardwareMonitorLib |
 | `installer/` | Inno Setup script |
 | `examples/release_signing.rs` | Creates the signing key and signs releases |
+| `tests/reports/` | What **Copy details** says on other PCs, used by the tests |
 | `tools/make_icons.py` | Generates the icons from `assets/logo-source.webp` |
 
 Why a C# helper in a Rust app: reading these sensors means knowing the register layouts
@@ -63,6 +64,22 @@ The helper runs as administrator without a prompt, which sets some firm limits:
   run from anywhere else, so ordinary programs cannot replace what it runs.
 - **It plays no part in updates.** Installing is always a click and a UAC prompt.
 
+## Hardware you don't have
+
+A report from **Copy details** is enough to see what someone else sees: it names every
+sensor with its reading, and says how the cores are laid out. When one comes in:
+
+1. Save it in `tests/reports/`, without anything its owner would rather keep.
+2. Add a test to `src/model_tests.rs` that calls `replay` on it, like the ones there, and
+   says what the widget should show.
+3. Fix `src/model.rs` until it does.
+
+The first three are made up from the sensor names in LibreHardwareMonitor's source, as their
+first line says. Replace each when a real one arrives.
+
+A sensor that the app can't name is listed but not counted, because it could be anything: a
+distance to the limit, or an input with nothing connected.
+
 ## Working on the UI
 
 The UI tests run the real widget headlessly and click through it, in `src/app_tests.rs`.
@@ -75,6 +92,9 @@ A few rules keep the look together:
 - **Every sensor has its own limit,** which `src/model.rs` takes from the hardware or its
   maker. Where neither gives one it is `typical`, and the UI says "about". Rows and the tray
   go by the sensor closest to its limit, which is not always the hottest.
+- **A notice says what is missing and offers what helps.** What people can do without closes
+  for good, and leaves its button beside **Sensor access** in Settings. An update has a line
+  of its own, so nothing hides it.
 - **Colours and sizes come from `src/theme.rs`.** Text there is readable (4.5:1 or better)
   on every background, and the component colours stay apart with any kind of colour vision.
 - **Controls come from `src/controls.rs`,** which gives each a name for screen readers and
@@ -94,16 +114,18 @@ the `THERMAL_EYE_CONFIG` environment variable points the app at a different sett
 
 ## Releasing
 
-1. Set the new `version` in `Cargo.toml`.
-2. Run `.\build.ps1`. With the signing key present, this also writes `dist\update.json`.
-3. Publish it, with the changes as the release notes:
+1. Set the new `version` in `Cargo.toml`, put it with its date at the top of `CHANGELOG.md`,
+   and merge that to `prod`. What was listed there as unreleased goes out too, so move it
+   under the new version.
+2. Wait for GitHub to build and try it.
+3. Run `.\release.ps1` on the PC with the signing key.
 
-   ```powershell
-   gh release create v<version> dist\ThermalEyeSetup-<version>.exe dist\update.json --title "<version>" --notes-file notes.md
-   ```
+That takes the installer which GitHub built from `prod`, so that anyone can check what went
+into it, signs it for the updater, and publishes it with its part of the changelog.
 
 Installed copies read `update.json` from the latest release, and **What's new** links to
-the `v<version>` tag, so keep that name and do not mark it as a pre-release. The repository
+the `v<version>` tag, so keep that name and do not mark it as a pre-release. Keep to plain
+numbers too: a copy numbered `1.0.0-rc.1` would never be offered `1.0.0`. The repository
 must be public, or installed copies cannot reach it.
 
 ### The signing key
@@ -122,5 +144,6 @@ refuses to replace an existing key, because a new key cuts existing users off.
 ### Testing an update
 
 `THERMAL_EYE_UPDATE_BASE` points the app at another folder of releases, such as a local
-web server. Signatures are still required, so this cannot be used to bypass them. The
-first check happens 30 seconds after launch.
+web server. Signatures are still required, so this cannot be used to bypass them: with the
+signing key present, `build.ps1` writes `dist\update.json` too. The first check happens 30
+seconds after launch.

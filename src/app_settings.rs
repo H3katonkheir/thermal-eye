@@ -63,13 +63,21 @@ impl Form<'_> {
         response.clicked()
     }
 
-    /// A button, or just the words while there is nothing to press.
-    fn button(&mut self, label: &str, hint: &str, text: Option<&str>) -> bool {
+    /// Buttons, or just the words while there is nothing to press. Returns the one clicked.
+    fn buttons(&mut self, label: &str, hint: &str, texts: &[&str]) -> Option<usize> {
         let row = self.advance(ROW_H);
-        let width = text.map_or(0.0, |text| text_width(self.ui, text, &strong(SMALL)) + 24.0);
-        let place = Rect::from_center_size(pos2(self.right - width / 2.0, row.center().y), vec2(width, CONTROL_H));
-        self.label(row, label, hint, place.left() - 10.0);
-        text.is_some_and(|text| button(self.ui, place, text))
+        let widths: Vec<f32> = texts.iter().map(|text| text_width(self.ui, text, &strong(SMALL)) + 24.0).collect();
+        let mut left = self.right + GAP - widths.iter().map(|width| width + GAP).sum::<f32>();
+        self.label(row, label, hint, left - 10.0);
+        let mut clicked = None;
+        for (index, (text, width)) in texts.iter().zip(widths).enumerate() {
+            let place = Rect::from_min_size(pos2(left, row.center().y - CONTROL_H / 2.0), vec2(width, CONTROL_H));
+            if button(self.ui, place, text) {
+                clicked = Some(index);
+            }
+            left += width + GAP;
+        }
+        clicked
     }
 
     /// Chips to tick, over as many lines as they need. Returns the one clicked.
@@ -108,14 +116,19 @@ impl Form<'_> {
     }
 }
 
+/// How much of the hardware can be read.
 fn sensor_access(monitor: &Monitor) -> &'static str {
     match &monitor.link {
-        Link::Connected { elevated: true } if monitor.driver_missing => "Limited: PawnIO driver not installed",
-        Link::Connected { elevated: true } => "Full access",
-        Link::Connected { elevated: false } => "Limited: not running as administrator",
         Link::Starting => "Starting",
         Link::AwaitingConsent => "Waiting for permission",
         Link::Lost(_) => "Disconnected",
+        Link::Connected { elevated: false } => "Limited: not running as administrator",
+        Link::Connected { elevated: true } => match monitor.pawnio {
+            PawnIo::Missing => "Limited: PawnIO driver not installed",
+            PawnIo::Outdated => "Limited: PawnIO driver too old",
+            PawnIo::Installed if monitor.cpu_stays_blank() => "Limited: no CPU temperature",
+            PawnIo::Installed => "Full access",
+        },
     }
 }
 
@@ -131,11 +144,15 @@ impl ThermalEye {
         if button(ui, done, "Done") {
             self.settings_open = false;
         }
-        let row = form.advance(ROW_H);
-        let access = sensor_access(monitor);
-        read_out(ui, row, "access", &format!("Sensor access: {access}"));
-        form.words(row, "Sensor access", "", form.right);
-        write(ui.painter(), pos2(form.right, baseline(row.center().y, MEDIUM)), Align::Max, access, body(MEDIUM), SOFT);
+        // The notice about it has the same button, until it is closed.
+        let closed = sensor_notice(monitor).filter(|notice| notice.is_among(&self.config.dismissed));
+        let action = closed.and_then(|notice| notice.action);
+        let texts: Vec<_> = action.iter().map(|(text, _)| *text).collect();
+        if form.buttons("Sensor access", sensor_access(monitor), &texts).is_some()
+            && let Some((_, command)) = action
+        {
+            self.ask_for(command);
+        }
         form.rule();
         self.display_settings(&mut form, monitor);
         form.rule();
@@ -219,18 +236,23 @@ impl ThermalEye {
             UpdateState::Failed(reason) => (reason.clone(), check),
         };
         let version = format!("Version {}", update::CURRENT_VERSION);
-        if form.button(&version, &status, action.map(|(text, _)| text))
+        let texts: Vec<_> = action.iter().map(|(text, _)| *text).collect();
+        if form.buttons(&version, &status, &texts).is_some()
             && let Some((_, command)) = action
         {
             let _ = self.commands.send(command);
         }
 
         let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_NOTE_TIME);
-        let hint = if copied { "Copied, ready to paste" } else { "Sensor details, for reporting a problem" };
-        if form.button("Diagnostics", hint, Some("Copy details")) {
+        let hint = if copied { "Copied, ready to paste" } else { "" };
+        if let Some(clicked) = form.buttons("Report a problem", hint, &["Copy details", "Open GitHub"]) {
+            // Either way: what the page on GitHub asks for is these details.
             form.ui.ctx().copy_text(diagnostics::report(monitor));
             self.copied_at = Some(Instant::now());
             form.ui.ctx().request_repaint_after(COPIED_NOTE_TIME);
+            if clicked == 1 {
+                let _ = self.commands.send(Command::OpenReportPage);
+            }
         }
     }
 }

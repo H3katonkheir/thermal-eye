@@ -1,0 +1,78 @@
+Not from a real PC: named after the source of LibreHardwareMonitor 0.9.6, with made-up readings.
+Cores: 0-1 2-3 4-5 6-7 8-9 10-11 12-13 14-15
+L3 caches: 8 MB for 0-7; 8 MB for 8-15
+
+Sensors now:
+[Motherboard] ASUS PRIME X470-PRO (/motherboard)
+[EmbeddedController] Embedded Controller (/lpc/ec)
+  Temperature/0   Chipset                             54.00
+  Temperature/1   CPU                                 61.00
+  Temperature/2   Motherboard                         36.00
+  Temperature/3   VRM                                 49.00
+  Temperature/4   VRM                                 49.00
+  Fan/0           CPU Optional Fan                    0.00
+[Cpu] AMD Ryzen 7 2700X (/amdcpu/0)
+  Load/2          CPU Core #1 Thread #1               25.00
+  Load/3          CPU Core #1 Thread #2               26.00
+  Load/4          CPU Core #2 Thread #1               25.00
+  Load/5          CPU Core #2 Thread #2               26.00
+  Load/6          CPU Core #3 Thread #1               25.00
+  Load/7          CPU Core #3 Thread #2               26.00
+  Load/8          CPU Core #4 Thread #1               25.00
+  Load/9          CPU Core #4 Thread #2               26.00
+  Load/10         CPU Core #5 Thread #1               25.00
+  Load/11         CPU Core #5 Thread #2               26.00
+  Load/12         CPU Core #6 Thread #1               25.00
+  Load/13         CPU Core #6 Thread #2               26.00
+  Load/14         CPU Core #7 Thread #1               25.00
+  Load/15         CPU Core #7 Thread #2               26.00
+  Load/16         CPU Core #8 Thread #1               25.00
+  Load/17         CPU Core #8 Thread #2               26.00
+  Load/0          CPU Total                           25.50
+  Load/1          CPU Core Max                        26.00
+  Power/0         Package                             61.24
+  Clock/1         Cores (Average)                     4047.00
+  Clock/2         Cores (Average Effective)           812.00
+  Clock/3         Core #1                             4025.00
+  Clock/4         Core #1 (Effective)                 700.00
+  Power/1         Core #1 (SMU)                       2.50
+  Clock/5         Core #2                             4050.00
+  Clock/6         Core #2 (Effective)                 740.00
+  Power/2         Core #2 (SMU)                       2.75
+  Clock/7         Core #3                             4075.00
+  Clock/8         Core #3 (Effective)                 780.00
+  Power/3         Core #3 (SMU)                       3.00
+  Clock/9         Core #4                             4025.00
+  Clock/10        Core #4 (Effective)                 820.00
+  Power/4         Core #4 (SMU)                       3.25
+  Clock/11        Core #5                             4050.00
+  Clock/12        Core #5 (Effective)                 860.00
+  Power/5         Core #5 (SMU)                       3.50
+  Clock/13        Core #6                             4075.00
+  Clock/14        Core #6 (Effective)                 900.00
+  Power/6         Core #6 (SMU)                       3.75
+  Clock/15        Core #7                             4025.00
+  Clock/16        Core #7 (Effective)                 940.00
+  Power/7         Core #7 (SMU)                       4.00
+  Clock/17        Core #8                             4050.00
+  Clock/18        Core #8 (Effective)                 980.00
+  Power/8         Core #8 (SMU)                       4.25
+  Temperature/0   Core (Tctl)                         72.00
+  Temperature/1   Core (Tdie)                         62.00
+  Clock/0         Bus Speed                           99.98
+[Memory] Virtual Memory (/vram)
+  Data/2          Memory Used                         10.90
+  Data/3          Memory Available                    8.20
+  Load/1          Memory                              41.30
+[Memory] Total Memory (/ram)
+  Data/0          Memory Used                         7.70
+  Data/1          Memory Available                    8.20
+  Load/0          Memory                              48.43
+[Storage] ST2000DM008-2FR102 (/hdd/0)
+  Temperature/0   Temperature                         38.00
+  Load/30         Used Space                          35.43
+  Data/31         Free Space                          1203.00
+  Data/32         Total Space                         1863.00
+  Load/51         Read Activity                       1.20
+  Load/52         Write Activity                      0.40
+  Load/53         Total Activity                      1.60

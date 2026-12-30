@@ -213,6 +213,15 @@ impl History {
         }
     }
 
+    /// Records that nothing came in for this many samples.
+    pub fn skip(&mut self, samples: usize) {
+        // After a day, and the minute that was going on, there is nothing left to push out.
+        let samples = samples.min((COARSE_SAMPLES + 1) * COARSE_SECONDS as usize);
+        for series in &mut self.series {
+            (0..samples).for_each(|_| series.push(f32::NAN));
+        }
+    }
+
     pub fn series(&self, id: SeriesId) -> &Series {
         &self.series[id]
     }
@@ -352,6 +361,24 @@ mod tests {
         assert_eq!((stats.now, stats.high), (Some(40.0), Some(90.0)));
         assert_eq!(history.series(id).stats(6 * 3600).low, Some(40.0), "the minute being gathered goes on");
         assert_eq!(history.series(id).fine_total, 62, "nothing counts twice");
+    }
+
+    #[test]
+    fn nothing_is_left_of_the_last_day_after_a_longer_gap() {
+        // At any point in a minute, because the one that was going on is in no bucket yet.
+        for before in [1, 59, 60, 61] {
+            let mut history = History::default();
+            let id = history.id("cpu");
+            for value in std::iter::repeat_n(90.0, before) {
+                history.set(id, value);
+                history.commit();
+            }
+            history.skip(3 * 24 * 3600);
+            history.set(id, 40.0);
+            history.commit();
+            let stats = history.series(id).stats(24 * 3600);
+            assert_eq!((stats.low, stats.high), (Some(40.0), Some(40.0)), "after {before} samples");
+        }
     }
 
     #[test]

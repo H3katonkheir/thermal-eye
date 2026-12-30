@@ -32,12 +32,14 @@ UninstallDisplayName=Thermal Eye
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+; The settings to remove belong to whoever uninstalls, which is the right one on most PCs.
+UsedUserAreasWarning=no
 
 [Tasks]
 Name: autostart; Description: "Start with Windows"
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
-Name: pawnio; Description: "Install the PawnIO driver (needed for CPU, RAM and motherboard temperatures)"; \
-    GroupDescription: "Hardware access (the FACEIT anti-cheat blocks this driver):"; Check: NeedsPawnIO and not IsUpdate
+Name: pawnio; Description: "Install the PawnIO kernel driver (for CPU, RAM and motherboard temperatures)"; \
+    GroupDescription: "Hardware access (the FACEIT anti-cheat blocks older versions):"; Check: NeedsPawnIO and not IsUpdate
 
 [Files]
 Source: "..\dist\thermal-eye.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -69,6 +71,9 @@ Filename: "{app}\thermal-eye.exe"; Parameters: "--helper --unregister-task"; Fla
 [UninstallDelete]
 ; Inno only removes folders it created, which misses a folder from an older setup.
 Type: dirifempty; Name: "{app}"
+; What the app itself saved: the log, downloaded updates and the settings.
+Type: filesandordirs; Name: "{localappdata}\ThermalEye"
+Type: filesandordirs; Name: "{userappdata}\ThermalEye"
 
 [Code]
 const
@@ -87,9 +92,15 @@ begin
   Result := ExpandConstant('{param:update|0}') = '1';
 end;
 
+// Also true for a version from before 2.0, which is too old. The same rule is in src/driver.rs.
 function NeedsPawnIO: Boolean;
+var
+  Version: String;
 begin
   Result := not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PawnIO');
+  if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO', 'DisplayVersion', Version) then
+    if StrToIntDef(Copy(Version, 1, Pos('.', Version) - 1), 2) < 2 then
+      Result := True;
 end;
 
 procedure RunTaskKill(const Arguments: String);

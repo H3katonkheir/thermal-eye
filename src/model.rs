@@ -200,6 +200,9 @@ pub enum Kind {
 #[derive(Clone, Debug)]
 pub struct Component {
     pub key: String,
+    /// What its energy is kept under. Graphics cards go by name, because `key` counts
+    /// them, and taking one out would give its energy to the next.
+    pub meter: String,
     pub kind: Kind,
     pub title: String,
     pub subtitle: String,
@@ -270,7 +273,8 @@ pub struct Power {
 /// A component that says what it draws.
 #[derive(Clone, Debug)]
 pub struct PowerPart {
-    pub key: String,
+    /// As in its component.
+    pub meter: String,
     pub kind: Kind,
     pub title: String,
     /// Watts that count in the total.
@@ -541,7 +545,7 @@ impl Monitor {
             for part in &power.parts {
                 let joules = f64::from(self.history.pending(part.series)) * seconds;
                 if joules > 0.0 {
-                    self.energy.add(moment.day, &part.key, joules / 3600.0);
+                    self.energy.add(moment.day, &part.meter, joules / 3600.0);
                 }
                 self.history.set(part.energy, joules as f32);
             }
@@ -750,6 +754,7 @@ impl<'a> Builder<'a> {
         ];
         self.components.push(Component {
             key: "cpu".into(),
+            meter: "cpu".into(),
             kind: Kind::Cpu,
             title: "CPU".into(),
             subtitle: short_cpu_name(&hw.name),
@@ -910,8 +915,7 @@ impl<'a> Builder<'a> {
             let whole = ["GPU Total", "GPU Package"].iter().find_map(|name| powers().find(|s| s.name == *name));
             let power = whole.or_else(|| powers().next()).map(|s| self.history.id(&s.id));
             extras.extend(power.map(|series| Extra::Reading { label: "Power".into(), series, unit: Unit::Watts }));
-            // AMD names those "Radeon(TM) Graphics" or "Radeon 780M Graphics".
-            if hw.id.starts_with("/gpu-intel-integrated") || (hw.kind == "GpuAmd" && hw.name.ends_with("Graphics")) {
+            if hw.id.starts_with("/gpu-intel-integrated") || (hw.kind == "GpuAmd" && is_inside_cpu(&hw.name)) {
                 self.integrated.push(key.clone());
             }
             extras.extend(self.reading(hw, "Clock", "GPU Core", "Clock", Unit::Megahertz));
@@ -928,8 +932,10 @@ impl<'a> Builder<'a> {
                 extras.push(Extra::Reading { label: "Fan".into(), series, unit: Unit::Rpm });
             }
 
+            let same = gpus[..index].iter().filter(|other| other.name == hw.name).count();
             self.components.push(Component {
                 key,
+                meter: if same > 0 { format!("{} ({})", hw.name, same + 1) } else { hw.name.clone() },
                 kind: Kind::Gpu,
                 title: if gpus.len() > 1 { format!("GPU {}", index + 1) } else { "GPU".into() },
                 subtitle: hw.name.replace("AMD Radeon ", "").replace("NVIDIA GeForce ", ""),
@@ -984,6 +990,7 @@ impl<'a> Builder<'a> {
         };
         self.components.push(Component {
             key: "ram".into(),
+            meter: "ram".into(),
             kind: Kind::Memory,
             title: "RAM".into(),
             subtitle,
@@ -1054,6 +1061,7 @@ impl<'a> Builder<'a> {
         let usage = (!activity.is_empty()).then(|| self.derive("storage/usage", Rule::Max(activity)));
         self.components.push(Component {
             key: "storage".into(),
+            meter: "storage".into(),
             kind: Kind::Storage,
             title: "Storage".into(),
             subtitle: format!("{} drive{}", drives.len(), if drives.len() == 1 { "" } else { "s" }),
@@ -1076,14 +1084,14 @@ impl<'a> Builder<'a> {
         let mut parts = Vec::new();
         for component in &self.components {
             let Some(sensor) = component.power else { continue };
-            let key = &component.key;
-            let inside = (cpu.is_some() && self.integrated.contains(key)).then_some(sensor);
+            let meter = &component.meter;
+            let inside = (cpu.is_some() && self.integrated.contains(&component.key)).then_some(sensor);
             parts.push(PowerPart {
-                key: key.clone(),
+                meter: meter.clone(),
                 kind: component.kind,
                 title: component.title.clone(),
-                series: if inside.is_some() { history.id(&format!("{key}/power")) } else { sensor },
-                energy: history.id(&format!("{key}/energy")),
+                series: if inside.is_some() { history.id(&format!("{meter}/power")) } else { sensor },
+                energy: history.id(&format!("{meter}/energy")),
                 inside,
             });
         }
@@ -1163,6 +1171,7 @@ impl<'a> Builder<'a> {
         self.judge(&counted, Limit::typical(70.0, 90.0));
         self.components.push(Component {
             key: "system".into(),
+            meter: "system".into(),
             kind: Kind::System,
             title: "System".into(),
             subtitle: board.replace("Gigabyte ", ""),
@@ -1177,6 +1186,15 @@ impl<'a> Builder<'a> {
             extras,
         });
     }
+}
+
+/// Whether AMD graphics are part of the processor. Those are called "Radeon(TM) Graphics",
+/// "Radeon 780M Graphics" or "Radeon(TM) RX Vega 11 Graphics". Some cards end that way too,
+/// such as "Radeon (TM) RX 480 Graphics", but have a number after RX or WX.
+fn is_inside_cpu(name: &str) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let is_card = words.windows(2).any(|pair| ["RX", "WX"].contains(&pair[0]) && pair[1].starts_with(|c: char| c.is_ascii_digit()));
+    name.ends_with("Graphics") && !is_card
 }
 
 fn probe(row: &Row) -> Option<Probe> {

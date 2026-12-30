@@ -188,7 +188,7 @@ fn round_up(watt_hours: f64) -> f64 {
 /// What each component used on a day, with its name and colour, and in one figure what
 /// others did that are no longer in the PC.
 fn used_on(monitor: &Monitor, day: Day) -> Vec<(&str, Color32, f64)> {
-    let of = |c: &'_ Component| monitor.energy.of(day, &c.key);
+    let of = |c: &'_ Component| monitor.energy.of(day, &c.meter);
     let mut used: Vec<_> = monitor.components.iter().map(|c| (c.title.as_str(), component_color(c.kind), of(c))).collect();
     let rest = monitor.energy.on(day) - used.iter().map(|(_, _, used)| used).sum::<f64>();
     // Adding in another order can leave a trace of nothing.

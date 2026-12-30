@@ -7,7 +7,7 @@ use crate::day::Day;
 /// Days kept, which is more than the widget shows: they can't be had back later.
 const KEPT_DAYS: i32 = 366;
 
-/// Watt-hours by day, and then by the key of the component.
+/// Watt-hours by day, and then by the meter of the component.
 #[derive(Default)]
 pub struct Energy {
     days: BTreeMap<Day, BTreeMap<String, f64>>,
@@ -40,6 +40,13 @@ impl Energy {
         match parts.get_mut(key) {
             Some(used) => *used += watt_hours,
             None => _ = parts.insert(key.to_owned(), watt_hours),
+        }
+    }
+
+    /// Adds what was counted elsewhere.
+    pub fn merge(&mut self, other: Self) {
+        for (day, parts) in other.days {
+            parts.into_iter().for_each(|(key, used)| self.add(day, &key, used));
         }
     }
 

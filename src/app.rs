@@ -487,18 +487,26 @@ impl ThermalEye {
     }
 
     fn graph_lines(&self, monitor: &Monitor, seconds: u32, columns: usize) -> Vec<Line> {
+        let mut lines = self.selected_lines(monitor);
+        for (line, id) in &mut lines {
+            line.points = monitor.history.series(*id).points(seconds, columns, line.measure == Measure::Hot);
+            if matches!(line.measure, Measure::Avg | Measure::Hot) {
+                line.points.iter_mut().for_each(|point| *point = Self::degrees(self.config.fahrenheit, *point));
+            }
+        }
+        lines.into_iter().map(|(line, _)| line).collect()
+    }
+
+    /// The lines that the graph has, still without points, and the series that each shows.
+    fn selected_lines(&self, monitor: &Monitor) -> Vec<(Line, usize)> {
         let metrics = &self.config.metrics;
         let line = |key: &str, name: &str, color: Color32, measure: Measure, id: usize| {
-            let mut points = monitor.history.series(id).points(seconds, columns, measure == Measure::Hot);
-            if matches!(measure, Measure::Avg | Measure::Hot) {
-                points.iter_mut().for_each(|point| *point = Self::degrees(self.config.fahrenheit, *point));
-            }
-            Line { key: key.to_owned(), name: name.to_owned(), measure, color, points }
+            (Line { key: key.to_owned(), name: name.to_owned(), measure, color, points: Vec::new() }, id)
         };
         // One sensor is its own hottest and average, so it takes whichever shows.
         let single = if metrics.high { Some(Measure::Hot) } else { metrics.avg.then_some(Measure::Avg) };
 
-        let mut lines: Vec<Option<Line>> = Vec::new();
+        let mut lines: Vec<Option<(Line, usize)>> = Vec::new();
         for component in self.visible(monitor) {
             let title = &component.title;
             if self.is_graphed(&component.key) {
@@ -520,6 +528,32 @@ impl ThermalEye {
         let total = self.visible_power(monitor).filter(|_| metrics.power && self.is_graphed(POWER));
         lines.push(total.map(|power| line(POWER, power::TOGETHER, POWER_COLOR, Measure::Power, power.total)));
         lines.into_iter().flatten().collect()
+    }
+
+    /// What to select while the graph has no lines, which leaves its plot out. Goes by what is
+    /// selected, as readings can also be missing for a moment: at the start, or once cleared.
+    fn graph_hint(&self, monitor: &Monitor) -> Option<&'static str> {
+        let metrics = &self.config.metrics;
+        let starting = monitor.components.is_empty();
+        let has_power = metrics.power && (starting || monitor.power.is_some());
+        let is_on = metrics.avg || metrics.high || metrics.usage || has_power;
+        let total = monitor.power.is_some() && self.is_graphed(POWER) && !config::contains(&self.config.hidden, POWER);
+        let has_graphed =
+            |component: &&Component| self.is_graphed(&component.key) || component.parts().any(|part| self.is_graphed(part.key));
+        let is_picked = if starting {
+            // No telling yet what is in the PC.
+            !self.config.graphed.is_empty()
+        } else {
+            total || self.visible(monitor).iter().any(has_graphed)
+        };
+        match (is_on, is_picked) {
+            (true, true) if starting || (total && has_power) || !self.selected_lines(monitor).is_empty() => None,
+            // Such as a core, which has no temperature on most CPUs.
+            (true, true) => Some("Turn on another kind of line to see the rows you picked."),
+            (true, false) => Some("Click the circle at the end of a row to put it on the graph."),
+            (false, true) => Some("Turn on Avg, Hot, Usage or Power to see their lines."),
+            (false, false) => Some("Turn on Avg, Hot, Usage or Power, then click the circle at the end of a row."),
+        }
     }
 
     /// The limit or else the warning that each thing on the graph came near.
@@ -563,7 +597,8 @@ impl ThermalEye {
         GRAPH_PLOT_H + if extra { graph::EXTRA_LANE_H } else { 0.0 }
     }
 
-    fn graph_panel(&mut self, ui: &mut Ui, grid: &Grid, monitor: &Monitor) {
+    /// The buttons for the kinds of line, over the plot or else the hint in its place.
+    fn graph_panel(&mut self, ui: &mut Ui, grid: &Grid, monitor: &Monitor, hint: Option<&str>) {
         let (controls, _) = ui.allocate_exact_size(vec2(grid.width, GRAPH_CONTROLS_H), Sense::hover());
         ui.painter().rect_filled(controls, 0.0, WELL);
         let mut x = controls.left() + 12.0;
@@ -583,17 +618,16 @@ impl ThermalEye {
             x += width + 4.0;
         }
 
+        if let Some(hint) = hint {
+            let (rect, _) = ui.allocate_exact_size(vec2(grid.width, GRAPH_TIP_H), Sense::hover());
+            Self::graph_note(ui, grid, rect, hint, rect.right() - 12.0);
+            return;
+        }
         let (rect, _) = ui.allocate_exact_size(vec2(grid.width, self.plot_height(monitor)), Sense::hover());
         ui.painter().rect_filled(rect, 0.0, WELL);
         let seconds = self.config.window_seconds.max(LEAST_GRAPH_SECONDS);
-        let metrics = &self.config.metrics;
         let plot = Plot {
             lines: self.graph_lines(monitor, seconds, rect.width() as usize),
-            hint: if metrics.avg || metrics.high || metrics.usage || metrics.power {
-                "Click the circle at the end of a row to put it on the graph."
-            } else {
-                "Turn on Avg, Hot, Usage or Power to see their lines."
-            },
             thresholds: self.graph_thresholds(monitor, seconds),
             labels: self.config.graph_labels,
             fahrenheit: self.config.fahrenheit,
@@ -606,15 +640,20 @@ impl ThermalEye {
     /// How to choose what the graph shows, until the user dismisses it.
     fn graph_tip(&mut self, ui: &mut Ui, grid: &Grid) {
         let (rect, _) = ui.allocate_exact_size(vec2(grid.width, GRAPH_TIP_H), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, WELL);
-        let y = rect.center().y - 3.0;
-        let close = Rect::from_center_size(pos2(rect.right() - 22.0, y), Vec2::splat(24.0));
-        let left = pos2(rect.left() + grid.size.name, baseline(y, SMALL));
+        let close = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y - 3.0), Vec2::splat(24.0));
         let text = "Click the circle at the end of a row to put it on the graph or take it off.";
-        fitted(ui, left, text, body(SMALL), MUTED, close.left() - left.x - 8.0);
+        Self::graph_note(ui, grid, rect, text, close.left() - 8.0);
         if icon_button(ui, close, icon::CLOSE, 9.0, None, "Hide this tip") {
             self.config.graph_tip_dismissed = true;
         }
+    }
+
+    /// A line of help in the graph's area, up to `end`.
+    fn graph_note(ui: &Ui, grid: &Grid, rect: Rect, text: &str, end: f32) {
+        ui.painter().rect_filled(rect, 0.0, WELL);
+        read_out(ui, rect.with_max_x(end), "graph note", text);
+        let left = pos2(rect.left() + grid.size.name, baseline(rect.center().y - 3.0, SMALL));
+        fitted(ui, left, text, body(SMALL), MUTED, end - left.x);
     }
 
     fn resize_to(&mut self, ctx: &Context, size: Vec2) {
@@ -693,7 +732,9 @@ impl ThermalEye {
         let compact = self.config.compact;
         let settings = self.settings_open && !compact;
         let graph = self.config.graph_open && !compact && !settings;
-        let tip = graph && !self.config.graph_tip_dismissed;
+        let hint = if graph { self.graph_hint(&monitor) } else { None };
+        // The hint says as much.
+        let tip = graph && hint.is_none() && !self.config.graph_tip_dismissed;
         let grid = Grid::new(&self.config);
         // The window cuts off what reaches past it, so help wraps to stay inside.
         ctx.global_style_mut(|style| style.spacing.tooltip_width = grid.width - 28.0);
@@ -710,7 +751,11 @@ impl ThermalEye {
             grid.size.title_h + BOTTOM_PAD,
             NOTICE_H * notices.iter().flatten().count() as f32,
             if settings { 0.0 } else { grid.size.header_h },
-            if graph { GRAPH_CONTROLS_H + self.plot_height(&monitor) } else { 0.0 },
+            match (graph, hint) {
+                (true, None) => GRAPH_CONTROLS_H + self.plot_height(&monitor),
+                (true, Some(_)) => GRAPH_CONTROLS_H + GRAPH_TIP_H,
+                (false, _) => 0.0,
+            },
             if tip { GRAPH_TIP_H } else { 0.0 },
         ]
         .iter()
@@ -742,7 +787,7 @@ impl ThermalEye {
             });
             if graph {
                 ui.add_space(BOTTOM_PAD);
-                self.graph_panel(ui, &grid, &monitor);
+                self.graph_panel(ui, &grid, &monitor, hint);
             }
             if tip {
                 self.graph_tip(ui, &grid);

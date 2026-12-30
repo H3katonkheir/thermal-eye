@@ -97,8 +97,6 @@ pub struct Threshold {
 
 pub struct Plot<'a> {
     pub lines: Vec<Line>,
-    /// Shown while there are no lines.
-    pub hint: &'a str,
     pub thresholds: Vec<Threshold>,
     /// Name the lines where they end.
     pub labels: bool,
@@ -207,7 +205,6 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
         pos2(rect.right() - right_axis, rect.bottom() - TIME_AXIS),
     );
     if plot.lines.is_empty() {
-        painter.text(rect.center(), Align2::CENTER_CENTER, plot.hint, body(MEDIUM), MUTED);
         return;
     }
 

@@ -1057,9 +1057,10 @@ fn the_graph_button_opens_the_graph_and_dots_choose_its_lines() {
     let closed = widget.height();
     widget.click_icon(icon::GRAPH);
     assert!(widget.app.config.graph_open);
-    assert_eq!(widget.height(), closed + GRAPH_CONTROLS_H + GRAPH_PLOT_H + GRAPH_TIP_H);
+    assert_eq!(widget.height(), closed + GRAPH_CONTROLS_H + GRAPH_TIP_H, "with nothing to draw yet");
 
     widget.click(widget.dot("RAM"));
+    assert_eq!(widget.height(), closed + GRAPH_CONTROLS_H + GRAPH_PLOT_H);
     assert_eq!(widget.app.config.graphed, ["ram"]);
     assert_eq!(widget.lines(), [("RAM".to_owned(), Measure::Hot), ("RAM".to_owned(), Measure::Usage)]);
 }
@@ -1279,11 +1280,140 @@ fn a_dismissed_graph_tip_stays_gone() {
 #[test]
 fn using_a_dot_also_dismisses_the_graph_tip() {
     let mut widget = Harness::new(Config { graph_open: true, graphed: Vec::new(), ..Config::default() });
-    let with_tip = widget.height();
     widget.click(widget.dot("GPU"));
     assert_eq!(widget.app.config.graphed, ["gpu0"]);
-    assert!(widget.app.config.graph_tip_dismissed);
-    assert_eq!(widget.height(), with_tip - GRAPH_TIP_H);
+    assert!(widget.app.config.graph_tip_dismissed && !widget.shows(GRAPH_TIP));
+}
+
+const PICK_A_ROW: &str = "Click the circle at the end of a row to put it on the graph.";
+const TURN_ON: &str = "Turn on Avg, Hot, Usage or Power to see their lines.";
+const TURN_ON_AND_PICK: &str = "Turn on Avg, Hot, Usage or Power, then click the circle at the end of a row.";
+const TURN_ON_ANOTHER: &str = "Turn on another kind of line to see the rows you picked.";
+
+/// The height of the window with only the buttons of the graph and a hint.
+fn collapsed_height() -> f32 {
+    INITIAL_HEIGHT + GRAPH_CONTROLS_H + GRAPH_TIP_H
+}
+
+#[test]
+fn the_graph_collapses_to_its_buttons_while_nothing_is_selected() {
+    for graph_tip_dismissed in [false, true] {
+        let mut widget =
+            Harness::new(Config { graph_open: true, graph_tip_dismissed, graphed: keys(&["cpu"]), ..Config::default() });
+        // The first of each is a column title.
+        let click = |widget: &mut Harness, text: &str| widget.click(widget.all(text)[1].center());
+        let tip = if graph_tip_dismissed { 0.0 } else { GRAPH_TIP_H };
+        let open = INITIAL_HEIGHT + GRAPH_CONTROLS_H + GRAPH_PLOT_H + tip;
+        assert_eq!(widget.height(), open);
+
+        click(&mut widget, "Hot");
+        assert_eq!(widget.height(), open, "usage is still on");
+        click(&mut widget, "Usage");
+        assert_eq!(widget.height(), collapsed_height());
+        assert!(widget.shows(TURN_ON) && !widget.shows(GRAPH_TIP));
+
+        click(&mut widget, "Hot");
+        assert_eq!(widget.height(), open, "and back");
+
+        widget.click(widget.dot("CPU"));
+        assert_eq!(widget.height(), collapsed_height());
+        assert!(widget.shows(PICK_A_ROW));
+
+        click(&mut widget, "Hot");
+        assert_eq!(widget.height(), collapsed_height());
+        assert!(widget.shows(TURN_ON_AND_PICK));
+        click(&mut widget, "Hot");
+
+        widget.click(widget.dot("GPU"));
+        assert_eq!(widget.height(), open - tip, "using a dot closes the tip");
+    }
+}
+
+#[test]
+fn hiding_what_is_on_the_graph_collapses_it() {
+    let mut widget = Harness::new(Config { graph_open: true, graphed: keys(&["cpu"]), ..Config::default() });
+    widget.app.config.hidden = keys(&["cpu"]);
+    (0..2).for_each(|_| widget.frame(Vec::new()));
+    assert_eq!(widget.height(), collapsed_height() - FULL.row_h);
+    assert!(widget.shows(PICK_A_ROW));
+}
+
+#[test]
+fn rows_without_the_kinds_of_line_that_are_on_collapse_the_graph() {
+    // The board has no usage, and the PC's power is only that.
+    for graphed in ["system", POWER] {
+        let metrics = config::Metrics { usage: true, ..NO_LINES };
+        let widget = Harness::new(Config { graph_open: true, graphed: keys(&[graphed]), metrics, ..Config::default() });
+        assert_eq!(widget.height(), collapsed_height(), "{graphed}");
+        assert!(widget.shows(TURN_ON_ANOTHER));
+    }
+}
+
+#[test]
+fn a_graph_that_waits_for_readings_keeps_its_height() {
+    let power = config::Metrics { power: true, ..NO_LINES };
+    for (graphed, metrics) in [("cpu", config::Metrics::default()), ("cpu", power.clone()), (POWER, power)] {
+        let mut widget = Harness::new(Config { graph_open: true, graphed: keys(&[graphed]), metrics, ..Config::default() });
+        // What the graph itself takes, whatever rows are above it.
+        let graph = |widget: &Harness| {
+            let monitor = widget.monitor.lock().unwrap();
+            (widget.app.graph_hint(&monitor), widget.app.plot_height(&monitor))
+        };
+        let expected = (None, GRAPH_PLOT_H);
+        assert_eq!(graph(&widget), expected);
+        let height = widget.height();
+        widget.click_icon(icon::CLEAR);
+        assert_eq!((graph(&widget), widget.height()), (expected, height), "once cleared");
+
+        // Before the helper says anything, then before its first readings.
+        widget.after(|monitor| *monitor = Monitor::new(Topology::default()));
+        assert_eq!(graph(&widget), expected, "at the start");
+        widget.after(|monitor| monitor.ingest(SCHEMA));
+        assert_eq!(graph(&widget), expected, "before the first readings");
+        widget.after(|monitor| monitor.ingest(&sample(45.0)));
+        assert_eq!(graph(&widget), expected, "with the first readings");
+    }
+}
+
+#[test]
+fn a_window_at_the_bottom_makes_room_when_the_graph_comes_back() {
+    for zoom in [100, 150] {
+        let factor = zoom as f32 / 100.0;
+        let mut widget = Harness::new(Config { graph_open: true, graphed: Vec::new(), zoom, ..Config::default() });
+        assert_eq!(widget.zoom().0, zoom);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 1000.0));
+        let at = |widget: &Harness, corner: Pos2| {
+            Some(Place { window: Rect::from_min_size(corner, widget.app.requested_size * factor), screen })
+        };
+        let bottom = pos2(20.0, (1000.0 - widget.height() * factor).round());
+        widget.app.place = at(&widget, bottom);
+        widget.click(widget.dot("CPU"));
+        let moved = pos2(20.0, (1000.0 - widget.height() * factor).round());
+        assert!(moved.y < bottom.y);
+        assert!(widget.commands.contains(&ViewportCommand::OuterPosition(moved / factor)), "at {zoom}%");
+
+        widget.app.place = at(&widget, moved);
+        widget.commands.clear();
+        widget.click(widget.dot("CPU"));
+        assert!(widget.commands.contains(&ViewportCommand::OuterPosition(bottom / factor)), "back at {zoom}%");
+    }
+}
+
+#[test]
+fn every_graph_hint_fits_the_narrowest_window() {
+    let usage = config::Metrics { usage: true, ..NO_LINES };
+    let cases = [
+        (keys(&[]), usage.clone(), PICK_A_ROW),
+        (keys(&["cpu"]), NO_LINES, TURN_ON),
+        (keys(&[]), NO_LINES, TURN_ON_AND_PICK),
+        (keys(&["system"]), usage, TURN_ON_ANOTHER),
+    ];
+    for (graphed, metrics, hint) in cases {
+        let columns = shown(false, false, false, false);
+        let widget = Harness::new(Config { graph_open: true, columns, graphed, metrics, ..Config::default() });
+        assert!(widget.shows(hint), "{hint:?} is cut short");
+        assert_tidy(&widget, hint);
+    }
 }
 
 // Settings.

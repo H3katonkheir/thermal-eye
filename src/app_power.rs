@@ -1,4 +1,4 @@
-//! The power row: what the parts draw now, what they used today, and on earlier days.
+//! The power row: what the parts draw now, and what they used over the span and by day.
 
 use super::table::{Item, NAME_GAP, OPENED_BOTTOM, OPENED_TOP, SENSOR_H, missing};
 use super::*;
@@ -73,14 +73,23 @@ impl ThermalEye {
                 None => missing(ui, pos2(right, line)),
             }
         }
-        let today = energy(monitor.energy.on(Moment::now().day));
+        // Live has no span to add anything up over.
+        let used = (!is_live(&self.config)).then(|| {
+            let used = energy(monitor.used(power.energy, self.config.window_seconds));
+            (used, format!("last {}", span_name(&self.config)))
+        });
         let end = pos2(x(grid.usage.max), line);
-        if compact {
-            let word = write(ui.painter(), end, Align::Max, "today", body(SMALL), MUTED);
-            figure(ui.painter(), pos2(word.left() - 4.0, line), &today, strong(size.other), TEXT);
-        } else {
-            figure(ui.painter(), end, &today, strong(size.other), TEXT);
-            write(ui.painter(), pos2(end.x, below), Align::Max, "today", body(SMALL), MUTED);
+        match &used {
+            Some((used, _)) if compact => {
+                // As in the headings, which is all there is room for.
+                let words = write(ui.painter(), end, Align::Max, span_name(&self.config), body(SMALL), MUTED);
+                figure(ui.painter(), pos2(words.left() - 4.0, line), used, strong(size.other), TEXT);
+            }
+            Some((used, span)) => {
+                figure(ui.painter(), end, used, strong(size.other), TEXT);
+                write(ui.painter(), pos2(end.x, below), Align::Max, span, body(SMALL), MUTED);
+            }
+            None => {}
         }
         let help = format!(
             "What the {measured} draw, going by their own sensors.\n\
@@ -94,7 +103,8 @@ impl ThermalEye {
         self.graph_dot(ui, grid, rect, POWER, "Power", POWER_COLOR);
 
         let now = monitor.latest(power.total).map_or("unknown".to_owned(), |watts| format!("{watts:.0} W"));
-        row.finish(ui, &format!("Power, {measured} only, now {now}, {today} today"));
+        let used = used.map_or(String::new(), |(used, span)| format!(", {used} in the {span}"));
+        row.finish(ui, &format!("Power, {measured} only, now {now}{used}"));
     }
 
     /// What each part draws and used, over the selected span.

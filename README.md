@@ -26,7 +26,7 @@
   whole components down to a single core or sensor, over anything from the last minute to
   the last 24 hours. Point at the graph to read out any moment.
 - **Power use:** what your CPU and graphics card draw right now, and how much energy they
-  used today and on each of the last 30 days.
+  used over the selected span and on each of the last 30 days.
 - **Every core:** open the CPU row to see how busy each core is, with its clock, and its
   power or temperature, grouped by die.
 - **Compact view:** a small window that stays out of the way, and can stay on top.
@@ -154,9 +154,12 @@ says **GPU only**. Graphics inside the CPU are part of the CPU's figure, and cou
 themselves only while the CPU gives none.
 
 Avg shows the watts right now, Max and Min those of the selected span, and the figure at
-the end is the energy used today. Open the row for each part, the last 7 and 30 days, and a
-bar for every day. That only counts while Thermal Eye is running. It carries on after a
-restart, and the bin leaves it alone. For watts on the graph, turn on **Power** above it.
+the end is the energy used over that span. Like the graph, that starts again when the app
+closes or you click the bin, and Live leaves it out.
+
+Open the row for each part, today, the last 7 and 30 days, and a bar for every day. Those
+count whenever Thermal Eye is running. They carry on after a restart, and the bin leaves
+them alone. For watts on the graph, turn on **Power** above it.
 
 ### Saved readings
 

@@ -7,6 +7,10 @@ const SCHEMA: &[u8] = include_bytes!("../tests/fixtures/schema.json");
 const TCTL: &str = "/amdcpu/0/temperature/2";
 const CCD1: &str = "/amdcpu/0/temperature/3";
 const CCD2: &str = "/amdcpu/0/temperature/4";
+const NVME: &str = "/nvme/3/temperature/0";
+const NVME_WARNING: &str = "/nvme/3/temperature/10";
+const NVME_LIMIT: &str = "/nvme/3/temperature/11";
+const HARD_DISK: &str = "/hdd/1/temperature/0";
 
 /// 16 cores with two threads each, on one 96 MB and one 32 MB L3 domain.
 fn topology() -> Topology {
@@ -68,6 +72,25 @@ fn cores_sit_on_their_die_and_the_larger_cache_is_marked() {
 }
 
 #[test]
+fn clocks_and_power_are_missing_if_all_of_them_read_zero() {
+    let mut monitor = monitor();
+    let core = |monitor: &Monitor, die: usize| component(monitor, "cpu").dies[die].cores[0].clone();
+    let (first, last) = (core(&monitor, 0), core(&monitor, 1));
+    let latest = |monitor: &Monitor, id: Option<SeriesId>| monitor.latest(id.unwrap());
+    let read = |monitor: &mut Monitor, clock: f32, power: f32| {
+        sample(monitor, &[("/amdcpu/0/clock/4", clock), ("/amdcpu/0/clock/20", 0.0), ("/amdcpu/0/power/1", power)]);
+    };
+
+    // As without the driver.
+    read(&mut monitor, 0.0, 0.0);
+    assert_eq!([first.clock, last.clock, first.power].map(|id| latest(&monitor, id)), [None; 3]);
+
+    // A core at rest while another works.
+    read(&mut monitor, 4200.0, 7.5);
+    assert_eq!([first.clock, last.clock, first.power].map(|id| latest(&monitor, id)), [Some(4200.0), Some(0.0), Some(7.5)]);
+}
+
+#[test]
 fn core_usage_averages_its_two_threads() {
     let mut monitor = monitor();
     // Logical processors 0 and 1 share physical core 1.
@@ -114,12 +137,112 @@ fn system_lists_the_cpu_socket_but_leaves_it_out_of_its_figures() {
 fn ram_shows_only_dimm_readings_and_adopts_the_limits_they_report() {
     let mut monitor = monitor();
     assert_eq!(component(&monitor, "ram").rows.len(), 2);
-    sample(&mut monitor, &[
-        ("/memory/dimm/1/temperature/3", 60.0),
-        ("/memory/dimm/1/temperature/5", 90.0),
-    ]);
-    let ram = component(&monitor, "ram");
-    assert_eq!((ram.warn, ram.critical), (60.0, 90.0));
+    assert_eq!(limit(&monitor, "ram", "DIMM 1"), Limit::typical(65.0, 85.0), "until it says");
+    let mut report = |warn: f32, max: f32| {
+        sample(&mut monitor, &[("/memory/dimm/1/temperature/3", warn), ("/memory/dimm/1/temperature/5", max)]);
+        limit(&monitor, "ram", "DIMM 1")
+    };
+    assert_eq!(report(55.0, 85.0), Limit::new(65.0, 85.0), "what sensors come with is no warning to act on");
+    assert_eq!(report(70.0, 95.0), Limit::new(70.0, 95.0));
+    assert!(limit(&monitor, "ram", "DIMM 3").typical, "a module speaks for itself only");
+}
+
+/// What the sensor of that name is judged by.
+fn limit(monitor: &Monitor, key: &str, name: &str) -> Limit {
+    let probe = component(monitor, key).probes.iter().find(|probe| probe.name == name).unwrap_or_else(|| panic!("no {name}"));
+    monitor.limit(probe.temp).unwrap()
+}
+
+/// The name, reading and limit of the sensor that a component is warned about.
+fn trouble(monitor: &Monitor, key: &str) -> Option<(String, f32, f32)> {
+    let sensor = monitor.trouble(component(monitor, key))?;
+    Some((sensor.probe.name.clone(), sensor.celsius, sensor.limit.max))
+}
+
+#[test]
+fn each_sensor_is_judged_by_its_own_limit() {
+    let mut monitor = monitor();
+    let warm = [(NVME, 70.0), (NVME_WARNING, 84.0), (NVME_LIMIT, 89.0), (HARD_DISK, 62.0)];
+    (0..10).for_each(|_| sample(&mut monitor, &warm));
+    let storage = component(&monitor, "storage");
+    assert_eq!(monitor.latest(storage.high), Some(70.0), "the SSD is warmer");
+    assert_eq!(trouble(&monitor, "storage"), Some(("WDC WD40EZRX-00SPEB0".into(), 62.0, 60.0)), "but fine, unlike the hard disk");
+    assert_eq!(limit(&monitor, "storage", "KINGSTON SKC3000S1024G"), Limit::new(84.0, 89.0));
+    // It can sit anywhere in the drive, so the drive's limits say nothing about it.
+    let second = storage.probes.iter().find(|probe| probe.name.ends_with("sensor 2")).unwrap();
+    assert_eq!(monitor.limit(second.temp), None);
+
+    assert_eq!(limit(&monitor, "gpu0", "Core"), Limit::typical(85.0, 90.0));
+    assert_eq!(limit(&monitor, "gpu0", "Hot Spot"), Limit::typical(95.0, 105.0));
+    assert_eq!(limit(&monitor, "storage", "ADATA SU630"), Limit::typical(60.0, 70.0));
+    assert_eq!(limit(&monitor, "system", "VRM MOS"), Limit::typical(70.0, 90.0));
+}
+
+#[test]
+fn a_warning_waits_for_the_heat_to_last_and_ends_once_it_is_over() {
+    let mut monitor = monitor();
+    let mut tctl = |celsius: f32, seconds: usize| {
+        (0..seconds).for_each(|_| sample(&mut monitor, &[(TCTL, celsius)]));
+        trouble(&monitor, "cpu").is_some()
+    };
+    assert!(!tctl(50.0, 20) && !tctl(94.0, 5), "a boost is not trouble");
+    assert!(tctl(94.0, 5));
+    assert!((0..4).all(|_| tctl(84.0, 1) && tctl(85.0, 1)), "hovering does not make it flicker");
+    assert!(!tctl(60.0, 1), "cooled down");
+    assert!(!tctl(50.0, 20) && tctl(86.0, 10));
+    assert!(!tctl(84.0, 20), "stayed under its warning");
+}
+
+#[test]
+fn clearing_the_history_does_not_call_off_a_warning() {
+    let mut monitor = monitor();
+    (0..10).for_each(|_| sample(&mut monitor, &[(TCTL, 90.0)]));
+    let cleared = monitor.history.clear();
+    assert!(trouble(&monitor, "cpu").is_some());
+    monitor.history.restore(cleared);
+    assert!(trouble(&monitor, "cpu").is_some());
+}
+
+#[test]
+fn nothing_is_current_while_the_helper_is_not_connected() {
+    let mut monitor = monitor();
+    (0..10).for_each(|_| sample(&mut monitor, &[(TCTL, 90.0)]));
+    let high = component(&monitor, "cpu").high;
+    assert_eq!(monitor.latest(high), Some(90.0));
+    monitor.link = Link::Lost("gone".into());
+    let stats = monitor.stats(high, 60);
+    assert_eq!((monitor.latest(high), stats.now, stats.high), (None, None, Some(90.0)));
+    assert_eq!(trouble(&monitor, "cpu"), None);
+}
+
+#[test]
+fn closeness_puts_every_warning_in_the_same_place() {
+    for limit in [Limit::new(84.0, 89.0), Limit::typical(50.0, 60.0), ten_below(100.0)] {
+        assert_eq!((limit.closeness(20.0), limit.closeness(limit.warn), limit.closeness(limit.max)), (0.0, Limit::WARNING, 1.0));
+        assert!(limit.closeness(limit.warn - 1.0) < Limit::WARNING && limit.closeness(limit.max + 5.0) > 1.0);
+    }
+    // Whatever a part reports has to give some scale.
+    for (warn, max) in [(80.0, 80.0), (90.0, 85.0), (1.0, 1.0), (1.0, 85.0)] {
+        let limit = Limit::new(warn, max);
+        assert!(limit.warn < limit.max && limit.closeness(45.0).is_finite(), "{warn} and {max} became {limit:?}");
+    }
+}
+
+#[test]
+fn processors_get_the_limit_their_maker_gives() {
+    let ryzen = |name: &str| {
+        let limit = cpu_limit(&format!("AMD Ryzen {name}"));
+        (limit.max, limit.typical)
+    };
+    assert_eq!(ryzen("9 9950X3D"), (95.0, false));
+    assert_eq!(ryzen("7 7800X3D 8-Core Processor"), (89.0, false));
+    assert_eq!(ryzen("7 5800X3D"), (90.0, false));
+    assert_eq!(ryzen("5 5600X"), (95.0, false));
+    assert_eq!(ryzen("Threadripper 2950X"), (68.0, false));
+    for unknown in ["AI 9 HX 370", "9 7945HX", "Threadripper 7980X", "7 3700X", "Z1 Extreme"] {
+        assert_eq!(ryzen(unknown), (95.0, true), "{unknown}");
+    }
+    assert_eq!(cpu_limit("Intel Core i5-13600K"), Limit::typical(90.0, 100.0));
 }
 
 #[test]
@@ -262,6 +385,20 @@ fn intel_cores_carry_clock_usage_and_package_power() {
             "package power is shown",
         );
     }
+}
+
+#[test]
+fn intel_cores_carry_their_temperature_and_only_the_package_keeps_a_row() {
+    let monitor = intel(6, 8, 91.0, 10.0, 100.0);
+    let cpu = component(&monitor, "cpu");
+    let rows: Vec<_> = cpu.rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(rows, ["CPU Package"]);
+    let cores = &cpu.dies[0].cores;
+    assert_eq!((cores[0].label.as_str(), cores[13].label.as_str()), ("P-Core 1", "E-Core 8"));
+    assert!(cores.iter().all(|core| monitor.latest(core.temp.unwrap()) == Some(91.0)));
+    assert_eq!(cpu.probes.len(), 15, "they all still count");
+    // The temperature and the distance to the limit add up to the limit.
+    assert_eq!(limit(&monitor, "cpu", "CPU Package"), Limit::new(90.0, 100.0));
 }
 
 #[test]

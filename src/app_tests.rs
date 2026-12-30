@@ -2,61 +2,67 @@
 
 use std::sync::mpsc::{Receiver, channel};
 
-use eframe::egui::{
-    self,
-    Event, Modifiers, PointerButton, RawInput, Rect, ViewportCommand, ViewportId, pos2,
-};
+use eframe::egui::accesskit::{Action, ActionRequest, Node, NodeId, TreeId};
+use eframe::egui::output::OutputEvent;
+use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Shape, ViewportId};
 
+use super::table::{Item, extra_values, frequency};
 use super::*;
 use crate::topology::{L3Domain, Topology};
 
 const SCHEMA: &[u8] = include_bytes!("../tests/fixtures/schema.json");
 
-/// Window widths with the default columns: AVG, HOT and MAX.
-const WIDTH: f32 = 602.0;
-const COMPACT_WIDTH: f32 = 336.0;
+/// Window widths with the default columns: Avg, Hot and Max.
+const WIDTH: f32 = 524.0;
+const COMPACT_WIDTH: f32 = 298.0;
+const LIVE: u32 = 1;
 
-/// Which of HOT, MAX, COOL and MIN to show.
+/// Which of Hot, Max, Cool and Min to show.
 fn shown(hot: bool, max: bool, cool: bool, min: bool) -> config::Columns {
     config::Columns { hot, max, cool, min }
 }
 
-/// Where the graph dots sit with the default columns.
-fn dot_x() -> f32 {
-    PAD + Columns::new(&Config::default()).dot()
+fn keys(keys: &[&str]) -> Vec<String> {
+    keys.iter().map(|key| key.to_string()).collect()
 }
 
-/// Vertical centre of a component row, by position in the list.
-fn row_y(index: usize) -> f32 {
-    TITLE_H + HEADER_H + COMPONENT_H * (index as f32 + 0.5)
+/// One sample in which every sensor reads the same, but for the limits that some report.
+fn sample(value: f32) -> Vec<u8> {
+    sample_with(value, &[])
 }
 
-/// Centre of a title bar button, counted from the right edge.
-fn button(index: usize, side: f32, width: f32, bar: f32) -> (f32, f32) {
-    (width - PAD - side / 2.0 - index as f32 * (side + 6.0), bar / 2.0)
-}
-
-fn full_button(index: usize) -> (f32, f32) {
-    button(index, 30.0, WIDTH, TITLE_H)
-}
-
-/// Distance from the top of the settings panel to the middle of a row.
-fn row_middle(row: usize) -> f32 {
-    SETTINGS_ROW_H * (row as f32 + 0.5)
+/// The same, with sensors by their ID that read something else.
+fn sample_with(value: f32, others: &[(&str, f32)]) -> Vec<u8> {
+    let schema: serde_json::Value = serde_json::from_slice(SCHEMA).unwrap();
+    let read = |sensor: &serde_json::Value| match sensor["name"].as_str().unwrap() {
+        "Thermal Sensor High Limit" => 55.0,
+        "Thermal Sensor Critical High Limit" => 85.0,
+        "Warning Temperature" => 84.0,
+        "Critical Temperature" => 89.0,
+        _ => others.iter().find(|(id, _)| sensor["id"] == *id).map_or(value, |(_, other)| *other),
+    };
+    let values: Vec<f32> = schema["sensors"].as_array().unwrap().iter().map(read).collect();
+    serde_json::json!({ "t": "values", "v": values }).to_string().into_bytes()
 }
 
 /// Text, and the part of it left visible by its clip rect, as when a scroll area hides rows.
-fn collect_text(shape: &egui::Shape, clip: Rect, into: &mut Vec<(String, Rect)>) {
+fn collect_text(shape: &Shape, clip: Rect, into: &mut Vec<(String, Rect)>) {
     match shape {
-        egui::Shape::Text(text) => {
+        // A copy in one colour is only the edge around a text.
+        Shape::Text(text) if text.override_text_color.is_none() => {
             let shown = text.visual_bounding_rect().intersect(clip);
             if shown.is_positive() {
                 into.push((text.galley.text().to_owned(), shown));
             }
         }
-        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_text(shape, clip, into)),
+        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_text(shape, clip, into)),
         _ => {}
     }
+}
+
+/// The same sample for long enough to be warned about.
+fn lasting(monitor: &mut Monitor, sample: &[u8]) {
+    (0..10).for_each(|_| monitor.ingest(sample));
 }
 
 struct Harness {
@@ -66,12 +72,18 @@ struct Harness {
     monitor: Arc<Mutex<Monitor>>,
     commands: Vec<ViewportCommand>,
     copied: Vec<String>,
+    /// Names of the controls that got the keyboard focus.
+    focused: Vec<String>,
+    /// What a screen reader finds in the window: each thing's role and words.
+    spoken: Vec<(NodeId, Role, String)>,
     /// Every piece of text drawn in the last frame, and where.
     drawn: Vec<(String, Rect)>,
     screen_height: f32,
+    seconds: f64,
 }
 
 impl Harness {
+    /// Healthy, with five samples of every sensor at 45.
     fn new(config: Config) -> Self {
         let topology = Topology {
             cores: (0..16).map(|core| vec![core * 2, core * 2 + 1]).collect(),
@@ -82,11 +94,8 @@ impl Harness {
         };
         let mut monitor = Monitor::new(topology);
         monitor.ingest(SCHEMA);
-        let count = SCHEMA.split(|&b| b == b'"').filter(|part| *part == b"kind").count();
-        let values = serde_json::json!({ "t": "values", "v": vec![45.0; count] }).to_string();
-        for _ in 0..5 {
-            monitor.ingest(values.as_bytes());
-        }
+        (0..5).for_each(|_| monitor.ingest(&sample(45.0)));
+        monitor.link = Link::Connected { elevated: true };
 
         let ctx = Context::default();
         install_fonts(&ctx);
@@ -94,15 +103,31 @@ impl Harness {
         let monitor = Arc::new(Mutex::new(monitor));
         let (sender, inbox) = channel();
         let app = ThermalEye::new(&ctx, monitor.clone(), sender, config);
-        let mut harness =
-            Self { ctx, app, inbox, monitor, commands: Vec::new(), copied: Vec::new(), drawn: Vec::new(), screen_height: 1400.0 };
+        let mut harness = Self {
+            ctx,
+            app,
+            inbox,
+            monitor,
+            commands: Vec::new(),
+            copied: Vec::new(),
+            focused: Vec::new(),
+            spoken: Vec::new(),
+            drawn: Vec::new(),
+            screen_height: 1400.0,
+            seconds: 0.0,
+        };
+        harness.frame(Vec::new());
         harness.frame(Vec::new());
         harness
     }
 
     fn frame(&mut self, events: Vec<Event>) {
+        // The window as last sized, or room to spare before the first frame.
+        let width = if self.width() > 0.0 { self.width() } else { 800.0 };
+        self.seconds += 1.0 / 60.0;
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.screen_width(), self.screen_height))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, self.screen_height))),
+            time: Some(self.seconds),
             events,
             ..Default::default()
         };
@@ -121,23 +146,115 @@ impl Harness {
                 self.copied.push(text.clone());
             }
         }
+        for event in &output.platform_output.events {
+            if let OutputEvent::FocusGained(info) = event {
+                self.focused.push(info.label.clone().unwrap_or_default());
+            }
+        }
+        if let Some(update) = &output.platform_output.accesskit_update {
+            let words = |node: &Node| node.label().or(node.value()).unwrap_or_default().to_owned();
+            self.spoken = update.nodes.iter().map(|(id, node)| (*id, node.role(), words(node))).collect();
+        }
         if let Some(viewport) = output.viewport_output.get(&ViewportId::ROOT) {
             self.commands.extend(viewport.commands.iter().cloned());
         }
     }
 
-    fn click(&mut self, (x, y): (f32, f32)) {
-        let pos = pos2(x, y);
-        let press = |pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        self.frame(vec![Event::PointerMoved(pos)]);
-        self.frame(vec![press(true)]);
-        self.frame(vec![press(false)]);
+    /// Changes something about the PC, as the helper or updater would.
+    fn after(&mut self, change: impl FnOnce(&mut Monitor)) {
+        change(&mut self.monitor.lock().unwrap());
         self.frame(Vec::new());
+    }
+
+    /// Asks for something the way a screen reader does, which need not be a click.
+    fn ask(&mut self, words: &str, action: Action) {
+        let (target_node, ..) = *self.spoken.iter().find(|(.., spoken)| spoken.starts_with(words)).expect("not found");
+        let request = ActionRequest { action, target_tree: TreeId::ROOT, target_node, data: None };
+        self.frame(vec![Event::AccessKitActionRequest(request)]);
+    }
+
+    fn press(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+
+    fn click(&mut self, pos: Pos2) {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.press(pos, true);
+        self.press(pos, false);
+        // One frame to ask for the new size, and one to draw at it.
+        (0..2).for_each(|_| self.frame(Vec::new()));
+    }
+
+    /// Clicks the first of this text on screen.
+    fn click_text(&mut self, text: &str) {
+        self.click(self.find(text).center());
+    }
+
+    fn click_icon(&mut self, icon: char) {
+        self.click_text(&icon.to_string());
+    }
+
+    fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+    }
+
+    /// Rests the pointer somewhere, with tooltips set to appear at once.
+    fn hover(&mut self, pos: Pos2) {
+        self.ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        // A click hides tooltips for a moment.
+        self.seconds += 1.0;
+        (0..4).for_each(|_| self.frame(vec![Event::PointerMoved(pos)]));
+    }
+
+    /// Where every piece of this text is, from the top down.
+    fn all(&self, text: &str) -> Vec<Rect> {
+        self.drawn.iter().filter(|(drawn, _)| drawn == text).map(|(_, rect)| *rect).collect()
+    }
+
+    fn find(&self, text: &str) -> Rect {
+        self.all(text).first().copied().unwrap_or_else(|| panic!("{text:?} is not among {:?}", self.drawn))
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        !self.all(text).is_empty()
+    }
+
+    fn shows_part(&self, part: &str) -> bool {
+        self.drawn.iter().any(|(text, _)| text.contains(part))
+    }
+
+    /// The circle at the end of the row with this name.
+    fn dot(&self, name: &str) -> Pos2 {
+        pos2(self.width() - FULL.margin / 2.0, self.find(name).center().y)
+    }
+
+    /// The middle of the temperature strip of the row with this name.
+    fn strip(&self, name: &str) -> Pos2 {
+        let title = self.find(name).center().y;
+        pos2(Grid::new(&self.app.config).strip.center(), title + FULL.strips_y - FULL.baseline + 5.0)
+    }
+
+    /// The middle of the graph's plot, above the tip if that shows.
+    fn plot(&self) -> Rect {
+        let tip = if self.app.config.graph_tip_dismissed { 0.0 } else { GRAPH_TIP_H };
+        let bottom = self.height() - BOTTOM_PAD - tip;
+        Rect::from_min_max(pos2(0.0, bottom - GRAPH_PLOT_H), pos2(self.width(), bottom))
+    }
+
+    /// The name and kind of every line on the graph.
+    fn lines(&self) -> Vec<(String, Measure)> {
+        let monitor = self.monitor.lock().unwrap();
+        self.app.graph_lines(&monitor, 60, 100).into_iter().map(|line| (line.name, line.measure)).collect()
+    }
+
+    fn open_settings(&mut self) {
+        self.click_icon(icon::SETTINGS);
+        assert!(self.app.settings_open);
     }
 
     fn height(&self) -> f32 {
@@ -147,318 +264,1053 @@ impl Harness {
     fn width(&self) -> f32 {
         self.app.requested_size.x
     }
-
-    /// The window as last sized, or room to spare before the first frame.
-    /// Bottom edge of the graph's plot, above the tip when it shows.
-    fn graph_bottom(&self) -> f32 {
-        let tip = if self.app.config.graph_tip_dismissed { 0.0 } else { GRAPH_TIP_H };
-        self.height() - BOTTOM_PAD - tip
-    }
-
-    fn screen_width(&self) -> f32 {
-        if self.width() > 0.0 { self.width() } else { 800.0 }
-    }
 }
 
-#[test]
-fn clicking_a_component_opens_and_closes_its_sensors() {
-    let mut widget = Harness::new(Config::default());
-    let closed = widget.height();
-
-    widget.click((100.0, row_y(1)));
-    assert_eq!(widget.app.config.expanded, ["gpu0"]);
-    assert!(widget.height() > closed, "the window grows to fit the sensors");
-
-    widget.click((100.0, row_y(1)));
-    assert!(widget.app.config.expanded.is_empty());
-    assert_eq!(widget.height(), closed);
-}
-
-#[test]
-fn the_cpu_dropdown_lists_every_core() {
-    let mut widget = Harness::new(Config { expanded: vec!["cpu".into()], ..Config::default() });
-    widget.frame(Vec::new());
-    let monitor = widget.monitor.clone();
-    let monitor = monitor.lock().unwrap();
-    let items = widget.app.items(&monitor);
-    let cores = items.iter().filter(|item| matches!(item, Item::Core(_))).count();
-    let dies = items.iter().filter(|item| matches!(item, Item::Sensor { die: true, .. })).count();
-    assert_eq!((cores, dies), (16, 2));
-}
-
-#[test]
-fn the_span_selector_changes_the_window() {
-    let mut widget = Harness::new(Config::default());
-    let mut x = PAD;
-    for (_, seconds, segment) in WINDOWS {
-        widget.click((x + segment / 2.0, TITLE_H + HEADER_H / 2.0));
-        assert_eq!(widget.app.config.window_seconds, seconds);
-        x += segment;
-    }
-}
-
-#[test]
-fn the_graph_button_opens_the_graph_and_dots_choose_its_lines() {
-    let mut widget = Harness::new(Config { graphed: Vec::new(), ..Config::default() });
-    let closed = widget.height();
-
-    widget.click(full_button(4));
-    assert!(widget.app.config.graph_open);
-    assert_eq!(widget.height(), closed + GRAPH_CONTROLS_H + GRAPH_PLOT_H + GRAPH_TIP_H);
-
-    widget.click((dot_x(), row_y(2)));
-    assert_eq!(widget.app.config.graphed, ["ram"]);
-    let monitor = widget.monitor.clone();
-    let lines = widget.app.graph_lines(&monitor.lock().unwrap(), 60, 100);
-    let labels: Vec<_> = lines.iter().map(|l| l.label.as_str()).collect();
-    assert_eq!(labels, ["RAM high", "RAM usage"]);
-}
-
-#[test]
-fn a_dot_does_not_also_open_the_row() {
-    let config = Config { graph_open: true, graphed: Vec::new(), ..Config::default() };
-    let mut widget = Harness::new(config);
-    widget.click((dot_x(), row_y(0)));
-    assert_eq!(widget.app.config.graphed, ["cpu"]);
-    assert!(widget.app.config.expanded.is_empty());
-}
-
-#[test]
-fn metric_chips_filter_the_graph() {
-    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
-    let y = widget.graph_bottom() - GRAPH_PLOT_H - GRAPH_CONTROLS_H + 18.0;
-    widget.click((PAD + 20.0, y));
-    assert!(!widget.app.config.metrics.high);
-    widget.click((PAD + 52.0 + 30.0, y));
-    assert!(widget.app.config.metrics.avg);
-    widget.click((PAD + 52.0 + 70.0 + 25.0, y));
-    assert!(!widget.app.config.metrics.usage);
-}
+// The title bar and the window.
 
 #[test]
 fn compact_mode_shrinks_the_window_and_can_be_left_again() {
     let mut widget = Harness::new(Config::default());
     let full = widget.height();
 
-    widget.click(full_button(2));
+    widget.click_icon(icon::COMPACT);
     assert!(widget.app.config.compact);
     assert_eq!(widget.width(), COMPACT_WIDTH);
     assert!(widget.height() < full);
 
-    widget.click(button(2, 26.0, COMPACT_WIDTH, COMPACT_TITLE_H));
+    widget.click_icon(icon::FULL);
     assert!(!widget.app.config.compact);
-    assert_eq!(widget.width(), WIDTH);
+    assert_eq!((widget.width(), widget.height()), (WIDTH, full));
 }
 
 #[test]
-fn pin_and_close_reach_the_window() {
+fn pin_minimise_and_close_reach_the_window() {
     let mut widget = Harness::new(Config::default());
-    widget.click(full_button(3));
-    assert!(widget.app.config.always_on_top);
-    widget.click(full_button(0));
-    let sent = |wanted: &ViewportCommand| widget.commands.iter().any(|c| c == wanted);
-    assert!(sent(&ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop)));
-    assert!(sent(&ViewportCommand::Close));
+    widget.click_icon(icon::PIN);
+    assert!(widget.app.config.always_on_top && widget.shows(&icon::PINNED.to_string()));
+    widget.click_icon(icon::MINIMIZE);
+    widget.click_icon(icon::CLOSE);
+    for wanted in
+        [ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop), ViewportCommand::Minimized(true), ViewportCommand::Close]
+    {
+        assert!(widget.commands.contains(&wanted), "{wanted:?} was not sent");
+    }
 }
 
 #[test]
 fn dragging_the_title_bar_moves_the_window() {
     let mut widget = Harness::new(Config::default());
     let (start, end) = (pos2(200.0, 20.0), pos2(240.0, 24.0));
-    let press = |pressed, pos| Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
     widget.frame(vec![Event::PointerMoved(start)]);
-    widget.frame(vec![press(true, start)]);
+    widget.press(start, true);
     widget.frame(vec![Event::PointerMoved(end)]);
     widget.frame(vec![Event::PointerMoved(end)]);
     assert!(widget.commands.contains(&ViewportCommand::StartDrag));
 }
 
 #[test]
-fn hovering_the_graph_is_safe_with_and_without_lines() {
-    for graphed in [vec!["cpu".to_owned()], Vec::new()] {
-        let mut widget = Harness::new(Config { graph_open: true, graphed, ..Config::default() });
-        let y = widget.graph_bottom() - GRAPH_PLOT_H / 2.0;
-        for x in [50.0, 300.0, WIDTH - 45.0] {
-            widget.frame(vec![Event::PointerMoved(pos2(x, y))]);
-        }
-    }
+fn the_window_opens_at_the_height_it_will_have() {
+    assert_eq!(Harness::new(Config::default()).height(), INITIAL_HEIGHT);
+}
+
+/// A screen of 1000 × 800 with a taskbar, and the window somewhere on it.
+fn placed(widget: &Harness, left: f32, top: f32) -> Option<Place> {
+    let window = Rect::from_min_size(pos2(left, top), widget.app.requested_size);
+    Some(Place { window, screen: Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 760.0)) })
 }
 
 #[test]
-fn hovering_a_graph_with_many_lines_does_not_crash() {
-    // More lines than the tooltip has room for in the plot's height.
-    let mut graphed = vec!["cpu".to_owned(), "gpu0".to_owned(), "ram".to_owned()];
-    graphed.extend((0..16).map(|core| format!("core:{core}")));
-    let config = Config { graph_open: true, expanded: vec!["cpu".into()], graphed, ..Config::default() };
-    let mut widget = Harness::new(config);
-    let monitor = widget.monitor.clone();
-    let lines = widget.app.graph_lines(&monitor.lock().unwrap(), 60, 100).len();
-    assert!(lines > graph::TOOLTIP_LINES, "only {lines} lines");
+fn a_window_in_a_corner_makes_room_to_grow_and_goes_back() {
+    let mut widget = Harness::new(Config { compact: true, ..Config::default() });
+    let corner = pos2(1000.0 - COMPACT_WIDTH, 760.0 - widget.height());
+    widget.app.place = placed(&widget, corner.x, corner.y);
+    widget.click_icon(icon::FULL);
+    let moved = pos2(1000.0 - WIDTH, 760.0 - widget.height());
+    assert!(widget.commands.contains(&ViewportCommand::OuterPosition(moved)));
 
-    let bottom = widget.graph_bottom();
-    // The test data is a few seconds old, so only the right end of the plot has values.
-    for y in [bottom - GRAPH_PLOT_H + 8.0, bottom - GRAPH_PLOT_H / 2.0, bottom - 30.0] {
-        for x in (40..widget.width() as usize - 20).step_by(4) {
-            widget.frame(vec![Event::PointerMoved(pos2(x as f32, y))]);
-        }
-    }
+    widget.app.place = placed(&widget, moved.x, moved.y);
+    widget.commands.clear();
+    widget.click_icon(icon::COMPACT);
+    assert!(widget.commands.contains(&ViewportCommand::OuterPosition(corner)));
 }
 
 #[test]
-fn reset_forgets_highs() {
+fn a_window_that_made_room_still_goes_back_after_a_restart() {
     let mut widget = Harness::new(Config::default());
-    widget.click(full_button(5));
+    let corner = pos2(1000.0 - WIDTH, 760.0 - INITIAL_HEIGHT);
+    widget.app.place = placed(&widget, corner.x, corner.y);
+    widget.click_icon(icon::GRAPH);
+    let moved = pos2(corner.x, 760.0 - widget.height());
+
+    let mut widget = Harness::new(widget.app.config.clone());
+    widget.app.place = placed(&widget, moved.x, moved.y);
+    widget.click_icon(icon::GRAPH);
+    assert!(widget.commands.contains(&ViewportCommand::OuterPosition(corner)));
+}
+
+#[test]
+fn a_window_moved_since_it_grew_stays_where_it_is() {
+    let mut widget = Harness::new(Config::default());
+    widget.app.place = placed(&widget, 400.0, 760.0 - INITIAL_HEIGHT);
+    widget.click_icon(icon::GRAPH);
+    widget.app.place = placed(&widget, 100.0, 20.0);
+    widget.commands.clear();
+    widget.click_icon(icon::GRAPH);
+    assert!(!widget.commands.iter().any(|command| matches!(command, ViewportCommand::OuterPosition(_))));
+}
+
+#[test]
+fn a_window_left_hanging_over_an_edge_is_not_pulled_in() {
+    let mut widget = Harness::new(Config::default());
+    widget.app.place = placed(&widget, 900.0, 100.0);
+    widget.click_icon(icon::GRAPH);
+    assert!(!widget.commands.iter().any(|command| matches!(command, ViewportCommand::OuterPosition(_))));
+}
+
+#[test]
+fn a_tall_window_is_capped_to_the_screen_and_scrolls() {
+    let expanded = keys(&["cpu", "gpu0", "ram", "storage", "system"]);
+    let mut widget = Harness::new(Config { expanded, graph_open: true, ..Config::default() });
+    widget.screen_height = 800.0;
+    widget.frame(Vec::new());
+    assert!(widget.height() <= 800.0 - SCREEN_MARGIN);
+}
+
+#[test]
+fn the_title_clears_the_buttons_at_every_width() {
+    for compact in [false, true] {
+        for (hot, max, cool, min) in COLUMN_SETS {
+            let widget = Harness::new(Config { compact, columns: shown(hot, max, cool, min), ..Config::default() });
+            let button = widget.find(&if compact { icon::FULL } else { icon::GRAPH }.to_string());
+            let title = widget.find(window::TITLE).right();
+            assert!(
+                title + 6.0 <= button.center().x - 14.0,
+                "columns {hot} {max} {cool} {min}: the title runs under the buttons"
+            );
+        }
+    }
+}
+
+#[test]
+fn bundled_images_decode_with_the_expected_shape() {
+    let mark = logo::decode(logo::MARK);
+    assert!(mark.width > mark.height, "the title bar mark is wide");
+    assert!(mark.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0), "the mark has no background");
+
+    let icon = logo::decode(logo::ICON);
+    assert_eq!((icon.width, icon.height), (256, 256));
+}
+
+// The keyboard and screen readers.
+
+#[test]
+fn tab_goes_through_every_control_and_each_has_a_name() {
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    (0..27).for_each(|_| widget.key(Key::Tab));
+    let bar = ["Graph", "Compact view", "Keep on top", "Settings", "Minimise", "Close"];
+    let spans = ["Live", "1m", "5m", "15m", "1h", "6h", "24h", "Clear the history"];
+    let rows = [
+        "CPU, average 45°, hottest 45°, usage 45%",
+        "CPU on the graph",
+        "GPU, average 45°, hottest 45°, usage 45%",
+        "GPU on the graph",
+        "RAM, average 45°, hottest 45°, usage 45%",
+        "RAM on the graph",
+        "Storage, average 45°, hottest 45°, usage 45%",
+        "Storage on the graph",
+        "System, average 45°, hottest 45°",
+        "System on the graph",
+    ];
+    let graph = ["Avg", "Hot", "Usage"];
+    let expected: Vec<&str> = [&bar[..], &spans, &rows, &graph].concat();
+    assert_eq!(widget.focused, expected);
+}
+
+#[test]
+fn a_screen_reader_finds_the_readings_and_what_can_be_pressed() {
+    let expanded = keys(&["cpu", "gpu0", "ram", "storage", "system"]);
+    let mut widget = Harness::new(Config { expanded, graph_open: true, ..Config::default() });
+    widget.ctx.enable_accesskit();
+    widget.after(|monitor| monitor.link = Link::Connected { elevated: false });
+    let finds = |widget: &Harness, words: &str| widget.spoken.iter().any(|(.., spoken)| spoken == words);
+    for words in [
+        "CPU, RAM and board temperatures need admin access",
+        "Tctl, now 45°",
+        "CCD1, now 45°, usage 45%",
+        "Core 16, usage 45%, 45 MHz",
+        "Package 45 W, Avg clock 45 MHz",
+        "Space 0 / 45 GB used · 45 GB free",
+        "Graph of the last 5m",
+    ] {
+        assert!(finds(&widget, words), "{words:?} is not among {:?}", widget.spoken);
+    }
+
+    widget.open_settings();
+    for words in ["Sensor access: Limited: not running as administrator", "Columns Avg always shows", "Start with Windows"] {
+        assert!(finds(&widget, words), "{words:?} is not among {:?}", widget.spoken);
+    }
+    let pressable = [Role::Button, Role::CheckBox, Role::RadioButton, Role::Switch];
+    let nameless = widget.spoken.iter().filter(|(_, role, words)| pressable.contains(role) && words.is_empty());
+    assert_eq!(nameless.count(), 0);
+}
+
+#[test]
+fn a_screen_reader_opens_and_closes_a_row() {
+    let mut widget = Harness::new(Config::default());
+    widget.ctx.enable_accesskit();
+    widget.frame(Vec::new());
+    widget.ask("GPU,", Action::Expand);
+    assert_eq!(widget.app.config.expanded, ["gpu0"]);
+    widget.ask("GPU,", Action::Collapse);
+    assert!(widget.app.config.expanded.is_empty());
+}
+
+#[test]
+fn enter_presses_what_tab_reached() {
+    let mut widget = Harness::new(Config::default());
+    widget.key(Key::Tab);
+    widget.key(Key::Enter);
+    assert!(widget.app.config.graph_open);
+}
+
+// The table.
+
+#[test]
+fn clicking_a_component_opens_and_closes_its_sensors() {
+    let mut widget = Harness::new(Config::default());
+    let closed = widget.height();
+
+    widget.click_text("GPU");
+    assert_eq!(widget.app.config.expanded, ["gpu0"]);
+    assert!(widget.height() > closed, "the window grows to fit the sensors");
+
+    widget.click_text("GPU");
+    assert!(widget.app.config.expanded.is_empty());
+    assert_eq!(widget.height(), closed);
+}
+
+#[test]
+fn the_cpu_lists_every_core_under_its_die() {
+    let widget = Harness::new(Config { expanded: keys(&["cpu"]), ..Config::default() });
     let monitor = widget.monitor.lock().unwrap();
-    let cpu = &monitor.components[0];
-    assert_eq!(monitor.stats(cpu.high, 300).high, None);
+    let mut seen = Vec::new();
+    for item in widget.app.items(&monitor) {
+        match item {
+            Item::Sensor(sensor) if sensor.die => seen.push((sensor.row.label.clone(), 0)),
+            Item::Cores(cores, _) => seen.last_mut().unwrap().1 += cores.len(),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, [("CCD1".to_owned(), 8), ("CCD2".to_owned(), 8)]);
+}
+
+#[test]
+fn a_core_shows_its_usage_clock_and_power() {
+    let mut widget = Harness::new(Config { expanded: keys(&["cpu"]), ..Config::default() });
+    assert_eq!(widget.all("45.0 W").len(), 16);
+    widget.hover(widget.find("16").center());
+    assert!(widget.shows("Core 16: 45 MHz\nBetween 45 MHz and 45 MHz in the last 5m"));
+}
+
+#[test]
+fn cores_with_no_clock_or_power_take_less_room() {
+    let config = Config { expanded: keys(&["cpu"]), ..Config::default() };
+    let full = Harness::new(config.clone()).height();
+    let mut widget = Harness::new(config);
+    widget.after(|monitor| {
+        let missing = monitor.history.id("nothing");
+        for core in monitor.components[0].dies.iter_mut().flat_map(|die| &mut die.cores) {
+            (core.clock, core.power) = (Some(missing), None);
+        }
+    });
+    assert_eq!(widget.height(), full - 2.0 * 2.0 * 13.5);
+    widget.hover(widget.find("16").center());
+    assert!(widget.shows("Core 16"), "there is nothing to add to its name");
+}
+
+#[test]
+fn live_leaves_the_lowest_and_highest_clock_out() {
+    let mut widget = Harness::new(Config { window_seconds: LIVE, expanded: keys(&["cpu"]), ..Config::default() });
+    widget.hover(widget.find("16").center());
+    assert!(widget.shows("Core 16: 45 MHz"));
+}
+
+#[test]
+fn the_span_selector_changes_the_window() {
+    let mut widget = Harness::new(Config::default());
+    for (name, seconds, _) in SPANS {
+        widget.click_text(name);
+        assert_eq!(widget.app.config.window_seconds, seconds);
+    }
+}
+
+#[test]
+fn usage_shows_the_latest_reading_not_the_span_average() {
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| monitor.ingest(&sample(90.0)));
+    assert!(widget.shows("90%"), "five samples at 45% and one at 90% average to 52%");
+}
+
+#[test]
+fn storage_usage_is_explained_as_activity_not_space() {
+    let mut widget = Harness::new(Config::default());
+    let usage = Grid::new(&widget.app.config).usage.center();
+    widget.hover(pos2(usage, widget.strip("Storage").y));
+    assert!(widget.shows("How busy the busiest drive is right now.\nOpen the row to see how full each one is"));
+}
+
+#[test]
+fn each_drive_shows_its_used_and_free_space_under_it() {
+    // Every sensor reads 45, so each drive has 45 GB in total and 45 GB free.
+    let widget = Harness::new(Config { expanded: keys(&["storage"]), ..Config::default() });
+    assert!(widget.shows("0 / 45 GB used · 45 GB free"));
+}
+
+#[test]
+fn a_single_sensor_leaves_hot_and_cool_to_its_component() {
+    let config = Config { expanded: keys(&["gpu0"]), columns: shown(true, true, true, true), ..Config::default() };
+    let widget = Harness::new(config);
+    let line = widget.find("Hot Spot").center().y;
+    let readings = widget.drawn.iter().filter(|(text, rect)| text == "45°" && (rect.center().y - line).abs() < 4.0);
+    assert_eq!(readings.count(), 3, "now, highest and lowest");
+}
+
+#[test]
+fn stopped_fans_are_hidden_but_a_gpu_in_zero_rpm_mode_is_not() {
+    let mut monitor = Monitor::new(Topology::default());
+    monitor.link = Link::Connected { elevated: true };
+    let id = monitor.history.id("fan");
+    monitor.history.set(id, 0.0);
+    monitor.history.commit();
+    let reading = |label: &str| Extra::Reading { label: label.into(), series: id, unit: Unit::Rpm };
+    let extras = [reading("Sys fan 3"), reading("Fan")];
+    assert_eq!(extra_values(&monitor, &extras), [("Fan".to_owned(), "0 RPM".to_owned())]);
+}
+
+#[test]
+fn frequencies_switch_units_at_a_gigahertz() {
+    assert_eq!(frequency(5520.0), "5.52 GHz");
+    assert_eq!(frequency(138.4), "138 MHz");
+}
+
+#[test]
+fn temperatures_use_a_plain_degree_sign() {
+    let widget = Harness::new(Config::default());
+    assert_eq!(widget.app.temp(52.4).as_bytes(), [b'5', b'2', 0xC2, 0xB0]);
+}
+
+// Temperatures that need attention.
+
+#[test]
+fn hovering_a_strip_shows_the_peak_and_the_limits() {
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| {
+        monitor.ingest(&sample(60.0));
+        monitor.ingest(&sample(50.0));
+    });
+    widget.hover(widget.strip("CPU"));
+    assert!(widget.shows("Closest to its limit: Tctl at 50°\nIn the last 5m: Tctl at 60°\nWarning from 85°, limit 95°"));
+}
+
+#[test]
+fn the_limits_follow_the_temperature_unit() {
+    let mut widget = Harness::new(Config { fahrenheit: true, window_seconds: LIVE, ..Config::default() });
+    widget.hover(widget.strip("CPU"));
+    assert!(widget.shows("Closest to its limit: Tctl at 113°\nWarning from 185°, limit 203°"));
+}
+
+#[test]
+fn the_limits_only_appear_over_the_strip_and_beside_it() {
+    let mut widget = Harness::new(Config::default());
+    widget.hover(widget.find("CPU").center());
+    assert!(!widget.shows_part("Warning from"));
+
+    let strip = widget.strip("CPU");
+    widget.hover(strip);
+    let tooltip = widget.drawn.iter().find(|(text, _)| text.contains("Warning from")).expect("no tooltip").1;
+    assert!(tooltip.top() > strip.y && tooltip.top() - strip.y < 40.0, "the tooltip is at {tooltip:?}, the strip at {strip:?}");
+}
+
+#[test]
+fn clicking_a_strip_still_opens_the_row() {
+    let mut widget = Harness::new(Config::default());
+    widget.click(widget.strip("CPU"));
+    assert_eq!(widget.app.config.expanded, ["cpu"]);
+}
+
+#[test]
+fn the_sensor_in_trouble_is_named_in_place_of_the_model() {
+    let mut widget = Harness::new(Config::default());
+    assert!(widget.shows("Ryzen 9 9950X3D"));
+    widget.after(|monitor| lasting(monitor, &sample(88.0)));
+    assert!(widget.shows("Tctl at 88°, limit 95°") && !widget.shows("Ryzen 9 9950X3D"));
+    assert!(widget.shows("Core at 88°, limit about 90°"), "not a figure that the graphics card gives");
+}
+
+#[test]
+fn only_the_name_gives_way_when_a_warning_is_too_long() {
+    let mut widget = Harness::new(Config::default());
+    let hot = sample_with(45.0, &[("/hdd/1/temperature/0", 62.0)]);
+    widget.after(|monitor| lasting(monitor, &hot));
+    let (shown, area) =
+        widget.drawn.iter().find(|(text, _)| text.ends_with("… at 62°, limit about 60°")).expect("no warning").clone();
+    assert!(shown.starts_with("WDC WD"));
+    widget.hover(area.center());
+    assert!(widget.shows("WDC WD40EZRX-00SPEB0 at 62°, limit about 60°"));
+}
+
+#[test]
+fn figures_take_the_colour_of_the_sensor_they_came_from() {
+    let widget = Harness::new(Config::default());
+    let mut monitor = widget.monitor.lock().unwrap();
+    // Fine for the SSD, but too much for the hard disk.
+    monitor.ingest(&sample_with(40.0, &[("/nvme/3/temperature/0", 70.0), ("/hdd/1/temperature/0", 62.0)]));
+    let storage = monitor.components.iter().find(|component| component.key == "storage").unwrap();
+    let figure = |reading| widget.app.figure(&monitor, reading, storage);
+    assert_eq!(figure(Reading::Hot), (Some(70.0), Heat::Normal));
+    assert_eq!(figure(Reading::Avg).1, Heat::Normal, "one of four drives");
+    let closest = monitor.closest(storage, |id| monitor.latest(id)).unwrap();
+    assert_eq!((closest.celsius, Heat::of(closest.closeness())), (62.0, Heat::Critical));
+}
+
+#[test]
+fn the_compact_view_marks_a_hot_component_with_an_icon() {
+    let mut widget = Harness::new(Config { compact: true, ..Config::default() });
+    let warning = icon::WARNING.to_string();
+    assert!(!widget.shows(&warning));
+    widget.after(|monitor| lasting(monitor, &sample_with(45.0, &[("/amdcpu/0/temperature/2", 88.0)])));
+    let mark = widget.find(&warning);
+    assert!((mark.center().y - widget.find("CPU").center().y).abs() < 3.0, "the icon is beside the name");
+    widget.hover(mark.center());
+    assert!(widget.shows("Tctl at 88°, limit 95°"));
+}
+
+#[test]
+fn readings_go_blank_once_nothing_comes_in_but_the_history_stays() {
+    let mut widget = Harness::new(Config { expanded: keys(&["cpu"]), graph_open: true, ..Config::default() });
+    let (height, shown) = (widget.height(), widget.all("45°").len());
+    widget.after(|monitor| monitor.link = Link::Lost("The sensor helper stopped".into()));
+    assert_eq!(widget.height(), height + NOTICE_H, "nothing else moves");
+    assert!(!widget.shows("45%") && !widget.shows_part("45 MHz"));
+    // Max, for the five components and the three sensors of the CPU.
+    assert_eq!(widget.all("45°").len(), 8, "of {shown} while connected");
+    assert_eq!(widget.lines().len(), 4, "the graph keeps its lines");
+}
+
+// Clearing the history.
+
+#[test]
+fn clearing_the_history_forgets_highs_until_undone() {
+    let mut widget = Harness::new(Config { expanded: keys(&["cpu"]), ..Config::default() });
+    widget.after(|monitor| {
+        monitor.ingest(&sample(60.0));
+        monitor.ingest(&sample(30.0));
+    });
+    assert!(widget.shows("60°"));
+    let height = widget.height();
+    widget.click_icon(icon::CLEAR);
+    assert!(!widget.shows("60°") && widget.shows("30°"), "only what is current stays");
+    assert_eq!(widget.height(), height, "and no row drops out");
+
+    widget.after(|monitor| monitor.ingest(&sample(20.0)));
+    widget.click_text("Undo");
+    assert!(widget.shows("60°") && widget.shows("20°"));
+    assert!(!widget.shows("Undo"));
+}
+
+#[test]
+fn undo_is_only_offered_for_a_moment() {
+    let mut widget = Harness::new(Config::default());
+    widget.click_icon(icon::CLEAR);
+    assert!(widget.shows("Undo"));
+    widget.app.cleared.as_mut().unwrap().0 -= UNDO_TIME;
+    widget.frame(Vec::new());
+    assert!(!widget.shows("Undo") && widget.app.cleared.is_none());
+}
+
+// Shortened text.
+
+#[test]
+fn hovering_shortened_text_shows_all_of_it() {
+    const LONG: &str = "A graphics card with an extremely long product name";
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| monitor.components[1].subtitle = LONG.into());
+    assert!(!widget.shows(LONG), "shortened until hovered");
+
+    widget.hover(widget.find("GPU").center());
+    assert!(!widget.shows(LONG), "only over the text itself");
+    widget.hover(widget.find("GPU").center() + vec2(0.0, 16.0));
+    assert!(widget.shows(LONG));
+}
+
+#[test]
+fn hovering_text_that_fits_adds_nothing() {
+    let mut widget = Harness::new(Config::default());
+    widget.hover(widget.find("RX 9070 XT").center());
+    assert_eq!(widget.all("RX 9070 XT").len(), 1);
+}
+
+#[test]
+fn a_shortened_sensor_name_also_shows_in_full() {
+    const LONG: &str = "A drive with a really very long model name";
+    let mut widget = Harness::new(Config { expanded: keys(&["storage"]), ..Config::default() });
+    // Two drives of the same model.
+    widget.after(|monitor| [0, 2].iter().for_each(|&row| monitor.components[3].rows[row].label = LONG.into()));
+    let short: Vec<_> = widget.drawn.iter().filter(|(text, _)| text.starts_with("A drive")).cloned().collect();
+    assert_eq!(short.len(), 2);
+    for (text, rect) in short {
+        assert!(text.ends_with('…'));
+        widget.hover(rect.center());
+        assert!(widget.shows(LONG));
+    }
+}
+
+#[test]
+fn a_second_sensor_of_a_drive_keeps_its_number_in_view() {
+    let widget = Harness::new(Config { expanded: keys(&["storage"]), ..Config::default() });
+    assert!(widget.shows("sensor 2"));
+}
+
+#[test]
+fn names_stop_short_of_the_temperatures() {
+    let expanded = keys(&["cpu", "gpu0", "ram", "storage", "system"]);
+    let mut widget = Harness::new(Config { expanded, ..Config::default() });
+    widget.after(|monitor| {
+        monitor.components[1].subtitle = "A graphics card with an extremely long product name".into();
+        monitor.components[3].rows[1].label = "A drive with a really very long model name".into();
+    });
+    // Whatever starts at the left edge, except readings that run on across the row.
+    let labels = ["Package", "Avg clock", "Power", "Clock", "VRAM", "Fan", "In use", "Space"];
+    let names = widget.drawn.iter().filter(|(text, rect)| {
+        (rect.left() - FULL.name).abs() < 3.0 && text.chars().any(char::is_alphabetic) && !labels.contains(&text.as_str())
+    });
+    let mut count = 0;
+    for (text, rect) in names {
+        assert!(rect.right() <= FULL.temps - 9.5, "{text:?} ends at {}", rect.right());
+        count += 1;
+    }
+    assert!(count > 20, "only {count} names");
+}
+
+#[test]
+fn fit_text_only_shortens_what_does_not_fit() {
+    let widget = Harness::new(Config::default());
+    let mut output = widget.ctx.run_ui(Default::default(), |ui| {
+        let font = body(11.0);
+        assert_eq!(fit_text(ui, "RX 9070 XT", &font, 160.0), "RX 9070 XT");
+        let long = "2 × A-DATA AX5U6000C3032G-BLABK";
+        let shown = fit_text(ui, long, &font, 120.0);
+        assert!(shown.ends_with('…') && shown.len() < long.len());
+        assert!(text_width(ui, &shown, &font) <= 120.0);
+        let one_more = format!("{}…", long.chars().take(shown.chars().count()).collect::<String>().trim_end());
+        assert!(text_width(ui, &one_more, &font) > 120.0, "{shown:?} could have kept another character");
+    });
+    output.textures_delta.clear();
+}
+
+// The columns.
+
+/// The column titles shown, in order.
+fn titles(widget: &Harness) -> Vec<&'static str> {
+    Reading::ALL.map(Reading::title).into_iter().filter(|title| widget.shows(title)).collect()
+}
+
+#[test]
+fn the_default_widths_show_every_column() {
+    assert_eq!(window_width(&Config::default()), WIDTH);
+    assert_eq!(window_width(&Config { compact: true, ..Config::default() }), COMPACT_WIDTH);
+}
+
+#[test]
+fn the_defaults_show_avg_hot_and_max() {
+    assert_eq!(titles(&Harness::new(Config::default())), ["Avg", "Hot", "Max"]);
+}
+
+#[test]
+fn max_and_min_show_in_every_span_but_live() {
+    for compact in [false, true] {
+        let config = Config { compact, columns: shown(true, true, true, true), ..Config::default() };
+        assert_eq!(titles(&Harness::new(config.clone())), ["Avg", "Hot", "Max", "Cool", "Min"]);
+
+        let live = Config { window_seconds: LIVE, ..config };
+        assert_eq!(titles(&Harness::new(live.clone())), ["Avg", "Hot", "Cool"]);
+        let narrow = Config { compact, columns: shown(true, false, true, false), ..Config::default() };
+        assert_eq!(window_width(&live), window_width(&narrow), "and take no room there");
+    }
+}
+
+#[test]
+fn a_heading_says_what_time_its_column_covers() {
+    for compact in [false, true] {
+        // Under the headings, so not the button that selects the span.
+        let times = |window_seconds: u32| {
+            let config = Config { compact, window_seconds, columns: shown(true, true, true, true), ..Config::default() };
+            let widget = Harness::new(config);
+            let under = |title: &str| {
+                let title = widget.find(title);
+                let below =
+                    |rect: &Rect| (rect.right() - title.right()).abs() < 3.0 && (6.0..18.0).contains(&(rect.top() - title.top()));
+                widget.drawn.iter().find(|(_, rect)| below(rect)).map(|(text, _)| text.clone())
+            };
+            titles(&widget).into_iter().chain(["Usage"]).map(|title| under(title).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(times(300), ["now", "now", "5m", "now", "5m", "now"]);
+        assert_eq!(times(86400), ["now", "now", "24h", "now", "24h", "now"]);
+        assert_eq!(times(LIVE), ["now"; 4]);
+    }
+}
+
+#[test]
+fn hidden_columns_narrow_the_window() {
+    for (compact, full, step) in [(false, WIDTH, FULL.step), (true, COMPACT_WIDTH, COMPACT.step)] {
+        let width = |columns| window_width(&Config { compact, columns, ..Config::default() });
+        assert_eq!(width(shown(false, true, false, false)), full - step);
+        assert_eq!(width(shown(true, false, false, false)), full - step);
+        assert_eq!(width(shown(false, false, false, false)), full - step, "keeps room for one column");
+        assert_eq!(width(shown(true, true, true, true)), full + 2.0 * step);
+    }
+}
+
+#[test]
+fn toggling_columns_resizes_the_window() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    assert_eq!(widget.width(), WIDTH);
+
+    widget.click_text("Hot");
+    assert!(!widget.app.config.columns.hot);
+    assert_eq!(widget.width(), WIDTH - FULL.step);
+    widget.click_text("Max");
+    widget.click_text("Cool");
+    widget.click_text("Min");
+    assert_eq!(widget.app.config.columns, shown(false, false, true, true));
+    assert_eq!(widget.width(), WIDTH);
+
+    // Settings cover the table, so the columns show once they close.
+    widget.click_text("Done");
+    assert_eq!(titles(&widget), ["Avg", "Cool", "Min"]);
+}
+
+#[test]
+fn columns_explain_themselves_in_the_table_and_the_settings() {
+    let mut widget = Harness::new(Config::default());
+    widget.hover(widget.find("Max").center());
+    assert!(widget.shows("Highest reading in the selected span"));
+
+    widget.open_settings();
+    widget.hover(widget.find("Max").center());
+    assert!(widget.shows("Highest reading in the selected span.\nLive has no span, so it leaves this out"));
+}
+
+#[test]
+fn old_column_choices_are_not_read_with_their_new_meaning() {
+    let old: Config = serde_json::from_str(r#"{"columns":{"min":true,"max":false}}"#).unwrap();
+    assert_eq!(old.columns, config::Columns::default());
+}
+
+// The graph.
+
+#[test]
+fn the_graph_button_opens_the_graph_and_dots_choose_its_lines() {
+    let mut widget = Harness::new(Config { graphed: Vec::new(), ..Config::default() });
+    let closed = widget.height();
+    widget.click_icon(icon::GRAPH);
+    assert!(widget.app.config.graph_open);
+    assert_eq!(widget.height(), closed + GRAPH_CONTROLS_H + GRAPH_PLOT_H + GRAPH_TIP_H);
+
+    widget.click(widget.dot("RAM"));
+    assert_eq!(widget.app.config.graphed, ["ram"]);
+    assert_eq!(widget.lines(), [("RAM".to_owned(), Measure::Hot), ("RAM".to_owned(), Measure::Usage)]);
+}
+
+#[test]
+fn a_dot_does_not_also_open_the_row() {
+    let mut widget = Harness::new(Config { graph_open: true, graphed: Vec::new(), ..Config::default() });
+    widget.click(widget.dot("CPU"));
+    assert_eq!(widget.app.config.graphed, ["cpu"]);
+    assert!(widget.app.config.expanded.is_empty());
+}
+
+#[test]
+fn a_core_is_graphed_by_clicking_it_while_the_graph_is_open() {
+    let mut widget = Harness::new(Config { expanded: keys(&["cpu"]), graphed: Vec::new(), ..Config::default() });
+    widget.click_text("16");
+    assert!(widget.app.config.graphed.is_empty(), "there is no graph to put it on");
+    widget.click_icon(icon::GRAPH);
+    widget.click_text("16");
+    assert_eq!(widget.lines(), [("Core 16".to_owned(), Measure::Usage)]);
+}
+
+#[test]
+fn the_kinds_of_line_can_be_turned_on_and_off() {
+    let mut widget = Harness::new(Config { graph_open: true, graphed: keys(&["cpu"]), ..Config::default() });
+    // The first of each is a column title.
+    let click = |widget: &mut Harness, text: &str| widget.click(widget.all(text)[1].center());
+    let kinds = |widget: &Harness| widget.lines().into_iter().map(|(_, measure)| measure).collect::<Vec<_>>();
+    assert_eq!(kinds(&widget), [Measure::Hot, Measure::Usage]);
+    click(&mut widget, "Avg");
+    assert_eq!(kinds(&widget), Measure::ALL);
+    click(&mut widget, "Hot");
+    click(&mut widget, "Usage");
+    assert_eq!(kinds(&widget), [Measure::Avg]);
+    click(&mut widget, "Avg");
+    assert!(widget.shows("Turn on Avg, Hot or Usage to see their lines."));
+}
+
+#[test]
+fn a_single_sensor_is_drawn_once_as_whichever_temperature_shows() {
+    let kinds = |high: bool, avg: bool| {
+        let metrics = config::Metrics { high, avg, usage: false };
+        let widget = Harness::new(Config { metrics, ..Config::default() });
+        let key = widget.monitor.lock().unwrap().components[1].rows[0].key.clone();
+        let mut widget = widget;
+        widget.app.config.graphed = vec![key];
+        widget.lines().into_iter().map(|(_, measure)| measure).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(true, true), [Measure::Hot]);
+    assert_eq!(kinds(false, true), [Measure::Avg]);
+    assert_eq!(kinds(false, false), []);
+}
+
+#[test]
+fn taking_a_sensor_off_the_graph_leaves_the_other_colours_alone() {
+    let mut widget = Harness::new(Config { graphed: keys(&["core:1", "core:2", "core:3"]), ..Config::default() });
+    let before = widget.app.series_color("core:3");
+    config::toggle_place(&mut widget.app.config.graphed, "core:1");
+    assert_eq!(widget.app.series_color("core:3"), before);
+    assert!(!widget.app.is_graphed("core:1"));
+
+    config::toggle_place(&mut widget.app.config.graphed, "core:4");
+    assert_eq!(widget.app.series_color("core:4"), SERIES[0], "the free colour is used again");
+}
+
+#[test]
+fn limits_are_only_drawn_once_a_component_comes_near() {
+    let mut widget = Harness::new(Config { graph_open: true, graphed: keys(&["cpu"]), ..Config::default() });
+    assert!(!widget.shows_part("CPU warning"));
+    widget.after(|monitor| monitor.ingest(&sample(81.0)));
+    assert!(widget.shows("CPU warning 85°"));
+    widget.after(|monitor| monitor.ingest(&sample(91.0)));
+    assert!(widget.shows("CPU limit 95°") && !widget.shows("CPU warning 85°"));
+}
+
+#[test]
+fn the_scale_makes_room_for_a_reading_and_its_limit() {
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    widget.after(|monitor| monitor.ingest(&sample(107.0)));
+    assert!(widget.shows("120°"));
+
+    // 102° and its limit of 105° are 216 and 221 in Fahrenheit, on either side of the usual scale's end.
+    let mut widget = Harness::new(Config { graph_open: true, fahrenheit: true, ..Config::default() });
+    widget.after(|monitor| monitor.ingest(&sample_with(45.0, &[("/gpu-amd/5/temperature/7", 102.0)])));
+    assert!(widget.shows("GPU limit about 221°") && widget.shows("260°"));
+}
+
+#[test]
+fn temperatures_and_usage_each_name_their_lines() {
+    let widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    for name in ["CPU", "GPU"] {
+        let ends = widget.all(name).into_iter().filter(|rect| rect.left() > widget.plot().center().x);
+        assert_eq!(ends.count(), 2, "{name}");
+    }
+}
+
+#[test]
+fn a_graphics_cards_sensors_say_so_on_the_graph() {
+    let graphed = keys(&["t:/gpu-amd/5/temperature/0", "t:/amdcpu/0/temperature/3"]);
+    let mut widget = Harness::new(Config { graph_open: true, graphed, ..Config::default() });
+    let names = |widget: &Harness| widget.lines().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert_eq!(names(&widget), ["CCD1", "CCD1", "GPU Core"]);
+    widget.after(|monitor| monitor.components[1].title = "GPU 1".into());
+    assert_eq!(names(&widget)[2], "GPU 1 Core");
+}
+
+#[test]
+fn hovering_the_graph_reads_out_what_is_there() {
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    let middle = widget.plot().center().y;
+    let mut reads_now = |x: f32| {
+        widget.hover(pos2(x, middle));
+        widget.shows("Now")
+    };
+    // The names take up some of the right side.
+    let now = (0..200).map(|step| WIDTH - step as f32 / 2.0).find(|&x| reads_now(x));
+    assert!(!reads_now(now.expect("the newest readings are at the right end") - 200.0));
+}
+
+#[test]
+fn hovering_the_graph_is_safe_with_any_number_of_lines() {
+    let mut many = keys(&["cpu", "gpu0", "ram"]);
+    many.extend((1..=16).map(|core| format!("core:{core}")));
+    for graphed in [Vec::new(), keys(&["cpu"]), many] {
+        let crowded = graphed.len() > graph::TOOLTIP_ROWS;
+        let mut widget = Harness::new(Config { graph_open: true, graphed, ..Config::default() });
+        let plot = widget.plot();
+        let mut counted = false;
+        for y in [plot.top() + 8.0, plot.center().y, plot.bottom() - 30.0] {
+            for x in (40..widget.width() as usize - 20).step_by(4) {
+                widget.frame(vec![Event::PointerMoved(pos2(x as f32, y))]);
+                counted |= widget.shows_part(" of 19");
+            }
+        }
+        assert_eq!(counted, crowded, "a list that is cut short says how long it is");
+    }
+}
+
+#[test]
+fn long_names_stay_inside_the_graph() {
+    const DRIVE: &str = "t:/nvme/3/temperature/0";
+    let metrics = config::Metrics { high: true, avg: true, usage: true };
+    let config = Config { graph_open: true, graphed: keys(&["cpu", DRIVE]), window_seconds: 60, metrics, ..Config::default() };
+    let mut widget = Harness::new(config);
+    widget.after(|monitor| {
+        (0..60).for_each(|_| monitor.ingest(&sample(45.0)));
+        let drive = monitor.components.iter_mut().flat_map(|part| &mut part.rows).find(|row| row.key == DRIVE).unwrap();
+        drive.label = "A drive with a name that goes on for longer than there could ever be room for".into();
+    });
+    let plot = widget.plot();
+    for x in (50..widget.width() as usize - 120).step_by(10) {
+        widget.frame(vec![Event::PointerMoved(pos2(x as f32, plot.center().y))]);
+        assert!(widget.shows_part(" ago"));
+        let inside = |rect: &Rect| rect.left() > 1.0 && rect.right() < widget.width() - 1.0;
+        let cut_off = widget.drawn.iter().find(|(text, rect)| !text.is_empty() && !inside(rect));
+        assert!(cut_off.is_none(), "{cut_off:?} with the pointer at {x}");
+    }
+}
+
+const GRAPH_TIP: &str = "Click the circle at the end of a row to put it on the graph or take it off.";
+
+#[test]
+fn the_graph_explains_its_dots_until_dismissed() {
+    let mut widget = Harness::new(Config::default());
+    assert!(!widget.shows(GRAPH_TIP), "only with the graph open");
+    widget.click_icon(icon::GRAPH);
+    assert!(widget.shows(GRAPH_TIP));
+    let with_tip = widget.height();
+
+    widget.click(widget.all(&icon::CLOSE.to_string())[1].center());
+    assert!(widget.app.config.graph_tip_dismissed);
+    assert!(!widget.shows(GRAPH_TIP));
+    assert_eq!(widget.height(), with_tip - GRAPH_TIP_H, "the window shrinks back");
+}
+
+#[test]
+fn a_dismissed_graph_tip_stays_gone() {
+    let config = Config { graph_open: true, graph_tip_dismissed: true, ..Config::default() };
+    assert!(!Harness::new(config.clone()).shows(GRAPH_TIP));
+
+    let saved: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+    assert!(saved.graph_tip_dismissed, "kept with the other settings");
+}
+
+#[test]
+fn using_a_dot_also_dismisses_the_graph_tip() {
+    let mut widget = Harness::new(Config { graph_open: true, graphed: Vec::new(), ..Config::default() });
+    let with_tip = widget.height();
+    widget.click(widget.dot("GPU"));
+    assert_eq!(widget.app.config.graphed, ["gpu0"]);
+    assert!(widget.app.config.graph_tip_dismissed);
+    assert_eq!(widget.height(), with_tip - GRAPH_TIP_H);
+}
+
+// Settings.
+
+#[test]
+fn settings_take_over_the_window_until_done() {
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    widget.open_settings();
+    assert!(widget.shows("Settings") && widget.shows("Temperature unit"));
+    assert!(!widget.shows("Usage") && !widget.shows("Ryzen 9 9950X3D"), "the table and graph are covered");
+
+    widget.click_text("Done");
+    assert!(!widget.app.settings_open);
+    assert!(widget.shows("Usage") && widget.shows("Ryzen 9 9950X3D"));
+}
+
+#[test]
+fn the_window_fits_the_settings() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    let last = widget.find("Diagnostics").bottom();
+    assert!((last..last + 30.0).contains(&widget.height()), "the last setting ends at {last} of {}", widget.height());
+}
+
+#[test]
+fn settings_can_be_left_in_several_ways() {
+    let ways: [fn(&mut Harness); 3] =
+        [|widget| widget.click_icon(icon::SETTINGS), |widget| widget.key(Key::Escape), |widget| widget.click_icon(icon::GRAPH)];
+    for leave in ways {
+        let mut widget = Harness::new(Config::default());
+        widget.open_settings();
+        leave(&mut widget);
+        assert!(!widget.app.settings_open && widget.shows("Usage"));
+    }
+}
+
+#[test]
+fn asking_for_the_graph_from_the_settings_never_closes_it() {
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    widget.open_settings();
+    widget.click_icon(icon::GRAPH);
+    assert!(widget.app.config.graph_open && !widget.app.settings_open);
+}
+
+#[test]
+fn switching_to_compact_leaves_settings() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    widget.click_icon(icon::COMPACT);
+    assert!(widget.app.config.compact && !widget.app.settings_open);
+    widget.click_icon(icon::FULL);
+    assert!(widget.shows("Usage"), "back to the table, not the settings");
 }
 
 #[test]
 fn settings_switch_units_and_hide_components() {
     let mut widget = Harness::new(Config::default());
-    assert_eq!(widget.app.temp(Some(100.0)), "100°");
-
-    widget.click(full_button(6));
-    assert!(widget.app.settings_open);
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    let left = PAD + X_NAME + 150.0;
-    widget.click((left + 46.0 + 20.0, top + row_middle(settings::UNIT_ROW)));
+    assert_eq!(widget.app.temp(100.0), "100°");
+    widget.open_settings();
+    widget.click_text("°F");
     assert!(widget.app.config.fahrenheit);
-    assert_eq!(widget.app.temp(Some(100.0)), "212°");
+    assert_eq!(widget.app.temp(100.0), "212°");
 
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.click((left + 10.0, top + row_middle(settings::COMPONENTS_ROW)));
+    widget.click_text("CPU");
     assert_eq!(widget.app.config.hidden, ["cpu"]);
-    let monitor = widget.monitor.clone();
-    assert_eq!(widget.app.visible(&monitor.lock().unwrap()).len(), 4);
+    assert_eq!(widget.app.visible(&widget.monitor.lock().unwrap()).len(), 4);
 }
 
 #[test]
-fn the_tray_icon_can_be_turned_off() {
-    let mut widget = Harness::new(Config::default());
-    assert!(widget.app.config.tray_icon, "on by default");
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    let (y, left) = (top + row_middle(settings::TRAY_ROW), PAD + X_NAME + 150.0);
-
-    widget.click((left + 20.0, y));
-    assert!(!widget.app.config.tray_icon);
-    widget.click((left + 46.0 + 20.0, y));
-    assert!(widget.app.config.tray_icon);
+fn components_that_do_not_fit_on_one_line_go_on_the_next() {
+    let mut widget = Harness::new(Config { columns: shown(false, false, false, false), ..Config::default() });
+    widget.open_settings();
+    let one_line = widget.height();
+    widget.after(|monitor| {
+        for number in 2..=5 {
+            let mut gpu = monitor.components[1].clone();
+            (gpu.key, gpu.title) = (format!("gpu{number}"), format!("GPU {number}"));
+            monitor.components.insert(number, gpu);
+        }
+    });
+    widget.frame(Vec::new());
+    assert!(widget.height() > one_line);
+    assert_tidy(&widget, "nine components");
+    widget.click_text("System");
+    assert_eq!(widget.app.config.hidden, ["system"]);
 }
 
 #[test]
-fn start_minimised_is_off_by_default_and_set_in_settings() {
+fn switches_work_from_anywhere_on_their_row() {
+    type Setting = fn(&Config) -> bool;
+    let switches: [(&str, bool, Setting); 4] = [
+        ("Start minimised", false, |config| config.start_minimized),
+        ("Temperature in tray", true, |config| config.tray_icon),
+        ("Hide taskbar button", true, |config| config.hide_taskbar_button),
+        ("Close to tray", false, |config| config.close_to_tray),
+    ];
     let mut widget = Harness::new(Config::default());
-    assert!(!widget.app.config.start_minimized, "off by default");
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.click((PAD + X_NAME + 150.0 + 46.0 + 20.0, top + row_middle(settings::MINIMIZED_ROW)));
-    assert!(widget.app.config.start_minimized);
+    widget.open_settings();
+    for (label, default, read) in switches {
+        assert_eq!(read(&widget.app.config), default, "{label} at first");
+        widget.click_text(label);
+        assert_eq!(read(&widget.app.config), !default, "{label} after a click on its name");
+        widget.click(pos2(widget.width() - 40.0, widget.find(label).center().y));
+        assert_eq!(read(&widget.app.config), default, "{label} after a click on its switch");
+    }
 }
 
 #[test]
-fn close_to_tray_is_set_in_settings_and_never_strands_the_window() {
+fn settings_that_need_the_tray_icon_say_so_without_it() {
     let mut widget = Harness::new(Config::default());
-    assert!(!widget.app.config.close_to_tray, "off by default");
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.click((PAD + X_NAME + 150.0 + 46.0 + 20.0, top + row_middle(settings::CLOSE_ROW)));
-    assert!(widget.app.config.close_to_tray);
-    assert!(widget.shows("Exit from the tray icon's menu"));
+    widget.open_settings();
+    assert!(widget.shows("Exit from the tray icon's menu") && widget.shows("Open it from the tray icon instead"));
+    widget.click_text("Temperature in tray");
+    assert_eq!(widget.all("Needs the temperature in tray").len(), 2);
+}
 
+#[test]
+fn only_new_installs_are_told_about_the_tray() {
+    assert!(!Config::default().tray_explained);
+    let old: Config = serde_json::from_str(r#"{"seen_version":"0.3.4"}"#).unwrap();
+    assert!(old.tray_explained);
+}
+
+#[test]
+fn closing_to_the_tray_never_strands_the_window() {
     // Without a tray icon to bring it back, the close button still closes.
-    widget.click(full_button(0));
-    assert!(widget.commands.iter().any(|c| matches!(c, ViewportCommand::Close)));
+    let mut widget = Harness::new(Config { close_to_tray: true, ..Config::default() });
+    widget.click_icon(icon::CLOSE);
+    assert!(widget.commands.contains(&ViewportCommand::Close));
 }
 
 #[test]
-fn the_taskbar_button_is_hidden_by_default_and_can_be_kept() {
+fn start_with_windows_follows_what_windows_has() {
     let mut widget = Harness::new(Config::default());
-    assert!(widget.app.config.hide_taskbar_button, "on by default");
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    let (y, left) = (top + row_middle(settings::TASKBAR_ROW), PAD + X_NAME + 150.0);
-    assert!(widget.shows("Open it from the tray icon instead"));
-
-    widget.click((left + 20.0, y));
-    assert!(!widget.app.config.hide_taskbar_button);
-    widget.click((left + 46.0 + 20.0, y));
-    assert!(widget.app.config.hide_taskbar_button);
-}
-
-#[test]
-fn start_with_windows_asks_only_when_the_setting_changes() {
-    let mut widget = Harness::new(Config::default());
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    let (y, left) = (top + row_middle(settings::AUTOSTART_ROW), PAD + X_NAME + 150.0);
-
-    widget.click((left + 20.0, y));
-    assert!(widget.inbox.try_recv().is_err(), "already off");
-
-    widget.click((left + 46.0 + 20.0, y));
+    widget.open_settings();
+    widget.click_text("Start with Windows");
     assert!(matches!(widget.inbox.try_recv(), Ok(Command::SetAutostart(true))));
+    widget.after(|monitor| monitor.autostart = true);
+    widget.click_text("Start with Windows");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::SetAutostart(false))));
 }
 
 #[test]
-fn a_missing_driver_offers_the_download_page() {
+fn settings_can_check_for_updates_and_turn_checks_off() {
     let mut widget = Harness::new(Config::default());
-    let full = widget.height();
-    {
-        let mut monitor = widget.monitor.lock().unwrap();
-        monitor.link = Link::Connected { elevated: true };
-        monitor.driver_missing = true;
-    }
-    widget.frame(Vec::new());
-    assert_eq!(widget.height(), full + BANNER_H, "the notice takes a row");
-    widget.click((WIDTH - PAD - 48.0, TITLE_H + BANNER_H / 2.0));
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::OpenDriverPage)));
+    widget.open_settings();
+    widget.click_text("Check now");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::CheckForUpdate)));
+    widget.click_text("Check for updates");
+    assert!(!widget.app.config.check_updates);
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::SetAutomaticUpdates(false))));
 }
 
 #[test]
-fn asking_for_admin_access_comes_before_the_driver_notice() {
+fn a_ready_update_can_be_installed_from_the_settings() {
     let mut widget = Harness::new(Config::default());
-    {
-        let mut monitor = widget.monitor.lock().unwrap();
-        monitor.link = Link::Connected { elevated: false };
-        monitor.driver_missing = true;
-    }
-    widget.frame(Vec::new());
-    widget.click((WIDTH - PAD - 48.0, TITLE_H + BANNER_H / 2.0));
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
-}
-
-#[test]
-fn a_ready_update_is_offered_and_installs_on_click() {
-    let mut widget = Harness::new(Config::default());
-    {
-        let mut monitor = widget.monitor.lock().unwrap();
-        monitor.link = Link::Connected { elevated: true };
-        monitor.update = UpdateState::Ready("9.9.9".into());
-    }
-    widget.frame(Vec::new());
-    widget.click((WIDTH - PAD - 48.0, TITLE_H + BANNER_H / 2.0));
+    widget.open_settings();
+    widget.after(|monitor| monitor.update = UpdateState::Ready("9.9.9".into()));
+    assert!(widget.shows("9.9.9 is ready"));
+    widget.click(widget.all("Install").last().unwrap().center());
     assert!(matches!(widget.inbox.try_recv(), Ok(Command::InstallUpdate)));
 }
 
 #[test]
-fn sensor_problems_outrank_the_update_notice() {
+fn an_update_in_progress_leaves_nothing_to_press() {
     let mut widget = Harness::new(Config::default());
-    {
-        let mut monitor = widget.monitor.lock().unwrap();
-        monitor.link = Link::Connected { elevated: false };
-        monitor.update = UpdateState::Ready("9.9.9".into());
+    widget.open_settings();
+    for (state, text) in [
+        (UpdateState::Checking, "Checking…"),
+        (UpdateState::Downloading("9.9.9".into()), "Downloading 9.9.9…"),
+        (UpdateState::Installing("9.9.9".into()), "Installing 9.9.9…"),
+    ] {
+        widget.after(|monitor| monitor.update = state);
+        assert!(widget.shows(text));
+        assert!(!widget.shows("Check now") && !widget.shows("Install"));
     }
-    widget.frame(Vec::new());
-    widget.click((WIDTH - PAD - 48.0, TITLE_H + BANNER_H / 2.0));
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
 }
+
+#[test]
+fn copy_details_puts_the_report_on_the_clipboard() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    widget.click_text("Copy details");
+    assert_eq!(widget.copied.len(), 1);
+    assert!(widget.copied[0].contains("AMD Ryzen 9 9950X3D"));
+    assert!(widget.shows("Copied, ready to paste"));
+}
+
+#[test]
+fn sensor_access_heads_the_settings() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    assert!(widget.shows("Full access"));
+    let access = widget.find("Sensor access").top();
+    for other in ["Temperature unit", "Components", "Columns", "Start with Windows", "Check for updates", "Diagnostics"] {
+        assert!(access < widget.find(other).top(), "Sensor access should come before {other}");
+    }
+}
+
+// Notices.
 
 fn bare_monitor(link: Link) -> Monitor {
     let mut monitor = Monitor::new(Topology { cores: Vec::new(), l3: Vec::new() });
@@ -467,13 +1319,46 @@ fn bare_monitor(link: Link) -> Monitor {
 }
 
 #[test]
+fn a_missing_driver_offers_the_download_page() {
+    let mut widget = Harness::new(Config::default());
+    let healthy = widget.height();
+    widget.after(|monitor| monitor.driver_missing = true);
+    assert_eq!(widget.height(), healthy + NOTICE_H, "the notice takes a row");
+    widget.click_text("Get PawnIO");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::OpenDriverPage)));
+}
+
+#[test]
+fn limited_access_offers_a_way_to_elevate_before_anything_else() {
+    let mut widget = Harness::new(Config { seen_version: Some("0.0.1".into()), ..Config::default() });
+    widget.after(|monitor| {
+        monitor.link = Link::Connected { elevated: false };
+        monitor.driver_missing = true;
+        monitor.update = UpdateState::Ready("9.9.9".into());
+    });
+    for other in ["Get PawnIO", "Install", "What's new"] {
+        assert!(!widget.shows(other), "{other} can wait");
+    }
+    widget.click_text("Grant access");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
+    assert!(widget.app.just_updated, "still waiting to be seen");
+}
+
+#[test]
+fn a_ready_update_is_offered_and_installs_on_click() {
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| monitor.update = UpdateState::Ready("9.9.9".into()));
+    widget.click_text("Install");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::InstallUpdate)));
+}
+
+#[test]
 fn notices_use_the_short_wording_in_the_compact_view() {
     let mut monitor = bare_monitor(Link::Connected { elevated: false });
-    let text = |monitor: &Monitor, compact| current_notice(monitor, compact).map(|(text, _)| text);
+    let text = |monitor: &Monitor, compact| current_notice(monitor, compact).map(|notice| notice.text);
     assert_eq!(text(&monitor, true).as_deref(), Some("Some sensors need admin access"));
     assert_eq!(text(&monitor, false).as_deref(), Some("CPU, RAM and board temperatures need admin access"));
 
-    monitor.link = Link::Connected { elevated: true };
     monitor.ingest(SCHEMA);
     monitor.link = Link::Connected { elevated: true };
     monitor.update = UpdateState::Ready("9.9.9".into());
@@ -484,8 +1369,8 @@ fn notices_use_the_short_wording_in_the_compact_view() {
 #[test]
 fn a_healthy_link_says_it_is_reading_until_sensors_arrive() {
     let mut monitor = bare_monitor(Link::Connected { elevated: true });
-    let notice = current_notice(&monitor, false);
-    assert!(matches!(notice, Some((ref text, None)) if text == "Reading sensors…"));
+    let notice = current_notice(&monitor, false).unwrap();
+    assert!(notice.text == "Reading sensors…" && notice.action.is_none());
 
     monitor.ingest(SCHEMA);
     monitor.link = Link::Connected { elevated: true };
@@ -494,51 +1379,22 @@ fn a_healthy_link_says_it_is_reading_until_sensors_arrive() {
 
 #[test]
 fn a_lost_helper_shows_its_reason_and_offers_to_reconnect() {
-    let monitor = bare_monitor(Link::Lost("The helper stopped".into()));
-    let notice = current_notice(&monitor, true);
-    assert!(matches!(notice, Some((ref text, Some(("Reconnect", Command::Connect)))) if text == "The helper stopped"));
+    let notice = current_notice(&bare_monitor(Link::Lost("The helper stopped".into())), true).unwrap();
+    assert_eq!(notice.text, "The helper stopped");
+    assert!(matches!(notice.action, Some(("Reconnect", Command::Connect))));
 }
 
 #[test]
-fn settings_can_check_for_updates_and_turn_checks_off() {
-    let mut widget = Harness::new(Config::default());
-    widget.monitor.lock().unwrap().link = Link::Connected { elevated: true };
-    widget.frame(Vec::new());
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    let left = PAD + X_NAME + 150.0;
-
-    widget.click((left + 40.0, top + row_middle(settings::VERSION_ROW)));
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::CheckForUpdate)));
-
-    widget.click((left + 20.0, top + row_middle(settings::UPDATES_ROW)));
-    assert!(!widget.app.config.check_updates);
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::SetAutomaticUpdates(false))));
+fn only_what_is_wrong_looks_like_a_problem() {
+    let problem = |link: Link| current_notice(&bare_monitor(link), false).unwrap().problem;
+    assert!(problem(Link::Lost("The helper stopped".into())) && problem(Link::Connected { elevated: false }));
+    assert!(!problem(Link::Starting) && !problem(Link::AwaitingConsent) && !problem(Link::Connected { elevated: true }));
 }
 
-#[test]
-fn nothing_can_be_clicked_while_an_update_is_in_progress() {
-    let mut widget = Harness::new(Config::default());
-    widget.monitor.lock().unwrap().update = UpdateState::Downloading("9.9.9".into());
-    widget.frame(Vec::new());
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.click((PAD + X_NAME + 190.0, top + row_middle(settings::VERSION_ROW)));
-    assert!(widget.inbox.try_recv().is_err());
-}
-
-/// A widget that last ran `seen` and is otherwise healthy.
+/// A widget that last ran `seen`.
 fn widget_after(seen: Option<&str>) -> Harness {
-    let config = Config { seen_version: seen.map(str::to_owned), ..Config::default() };
-    let mut widget = Harness::new(config);
-    widget.monitor.lock().unwrap().link = Link::Connected { elevated: true };
-    widget.frame(Vec::new());
-    widget
+    Harness::new(Config { seen_version: seen.map(str::to_owned), ..Config::default() })
 }
-
-const BANNER_Y: f32 = TITLE_H + BANNER_H / 2.0;
-const WHATS_NEW_X: f32 = WIDTH - PAD - 20.0 - 6.0 - 48.0;
-const DISMISS_X: f32 = WIDTH - PAD - 10.0;
 
 #[test]
 fn a_fresh_install_announces_nothing_and_records_the_version() {
@@ -563,19 +1419,19 @@ fn the_same_version_announces_nothing() {
 fn whats_new_opens_the_release_notes_and_clears_the_notice() {
     let mut widget = widget_after(Some("0.0.1"));
     assert!(widget.app.just_updated);
-    let with_banner = widget.height();
+    let with_notice = widget.height();
 
-    widget.click((WHATS_NEW_X, BANNER_Y));
+    widget.click_text("What's new");
     assert!(matches!(widget.inbox.try_recv(), Ok(Command::OpenReleaseNotes)));
     assert!(!widget.app.just_updated);
     assert_eq!(widget.app.config.seen_version.as_deref(), Some(update::CURRENT_VERSION));
-    assert_eq!(widget.height(), with_banner - BANNER_H, "the window shrinks back");
+    assert_eq!(widget.height(), with_notice - NOTICE_H, "the window shrinks back");
 }
 
 #[test]
 fn dismissing_the_notice_opens_nothing_and_it_stays_gone() {
     let mut widget = widget_after(Some("0.0.1"));
-    widget.click((DISMISS_X, BANNER_Y));
+    widget.click(widget.all(&icon::CLOSE.to_string())[1].center());
     assert!(widget.inbox.try_recv().is_err());
     assert!(!widget.app.just_updated);
 
@@ -584,317 +1440,11 @@ fn dismissing_the_notice_opens_nothing_and_it_stays_gone() {
 }
 
 #[test]
-fn the_notice_waits_while_a_sensor_problem_is_showing() {
-    let mut widget = widget_after(Some("0.0.1"));
-    widget.monitor.lock().unwrap().link = Link::Connected { elevated: false };
-    widget.frame(Vec::new());
-    widget.click((WIDTH - PAD - 48.0, BANNER_Y));
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
-    assert!(widget.app.just_updated, "still waiting to be seen");
-}
-
-#[test]
 fn release_notes_point_at_the_running_version() {
     assert!(update::release_notes_url().ends_with(&format!("/releases/tag/v{}", update::CURRENT_VERSION)));
 }
 
-#[test]
-fn copy_details_puts_the_report_on_the_clipboard() {
-    let mut widget = Harness::new(Config::default());
-    widget.monitor.lock().unwrap().link = Link::Connected { elevated: true };
-    widget.frame(Vec::new());
-    widget.click(full_button(6));
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.click((PAD + X_NAME + 150.0 + 40.0, top + row_middle(settings::DIAGNOSTICS_ROW)));
-    assert_eq!(widget.copied.len(), 1);
-    assert!(widget.copied[0].contains("AMD Ryzen 9 9950X3D"));
-}
-
-impl Harness {
-    fn shows(&self, text: &str) -> bool {
-        self.drawn.iter().any(|(drawn, _)| drawn == text)
-    }
-
-    /// Rests the pointer somewhere, with tooltips set to appear at once.
-    fn hover(&mut self, (x, y): (f32, f32)) {
-        self.ctx.global_style_mut(|style| {
-            style.interaction.tooltip_delay = 0.0;
-            style.interaction.show_tooltips_only_when_still = false;
-        });
-        for _ in 0..4 {
-            self.frame(vec![Event::PointerMoved(pos2(x, y))]);
-        }
-    }
-}
-
-const LIVE: u32 = 1;
-const RAM_SUBTITLE: &str = "2 × A-DATA AX5U6000C3032G-BLABK";
-
-#[test]
-fn hovering_shortened_text_shows_all_of_it() {
-    let mut widget = Harness::new(Config::default());
-    widget.frame(Vec::new());
-    assert!(!widget.shows(RAM_SUBTITLE), "shortened until hovered");
-
-    widget.hover((PAD + X_NAME + 40.0, row_y(2) + 9.0));
-    assert!(widget.shows(RAM_SUBTITLE));
-}
-
-#[test]
-fn the_tooltip_only_appears_over_the_text_itself() {
-    let mut widget = Harness::new(Config::default());
-    widget.hover((PAD + X_AVG, row_y(2)));
-    assert!(!widget.shows(RAM_SUBTITLE));
-}
-
-#[test]
-fn hovering_text_that_fits_adds_nothing() {
-    let mut widget = Harness::new(Config::default());
-    widget.hover((PAD + X_NAME + 20.0, row_y(1) + 9.0));
-    assert_eq!(widget.drawn.iter().filter(|(text, _)| text == "RX 9070 XT").count(), 1);
-}
-
-#[test]
-fn each_drive_shows_its_used_and_free_space_under_it() {
-    let mut widget = Harness::new(Config { expanded: vec!["storage".into()], ..Config::default() });
-    // Every sensor reads 45, so each drive has 45 GB in total and 45 GB free.
-    widget.frame(Vec::new());
-    assert!(widget.shows("0 / 45 GB used · 45 GB free"));
-}
-
-#[test]
-fn usage_shows_the_latest_reading_not_the_span_average() {
-    let mut widget = Harness::new(Config { expanded: vec!["storage".into()], ..Config::default() });
-    {
-        let mut monitor = widget.monitor.lock().unwrap();
-        let count = SCHEMA.split(|&b| b == b'"').filter(|part| *part == b"kind").count();
-        monitor.ingest(serde_json::json!({ "t": "values", "v": vec![90.0; count] }).to_string().as_bytes());
-    }
-    widget.frame(Vec::new());
-    assert!(widget.shows("90%"), "five samples at 45% and one at 90% average to 52%");
-}
-
-#[test]
-fn a_shortened_sensor_name_also_shows_in_full() {
-    let mut widget = Harness::new(Config { expanded: vec!["storage".into()], ..Config::default() });
-    widget.monitor.lock().unwrap().components[3].rows[1].label = "A drive with a really very long model name".into();
-    widget.frame(Vec::new());
-    assert!(!widget.shows("A drive with a really very long model name"));
-
-    let rows_above = TITLE_H + HEADER_H + COMPONENT_H * 4.0;
-    widget.hover((PAD + X_NAME + 30.0, rows_above + SENSOR_H * 1.5));
-    assert!(widget.shows("A drive with a really very long model name"));
-}
-
-#[test]
-fn live_keeps_the_current_readings_but_not_max_or_min() {
-    let mut widget = Harness::new(Config { window_seconds: LIVE, columns: shown(true, true, true, true), ..Config::default() });
-    widget.frame(Vec::new());
-    assert!(widget.shows("AVG") && widget.shows("HOT") && widget.shows("COOL") && widget.shows("USAGE"));
-    assert!(!widget.shows("MAX") && !widget.shows("MIN"));
-}
-
-#[test]
-fn other_spans_show_every_column_turned_on() {
-    let mut widget = Harness::new(Config { columns: shown(true, true, true, true), ..Config::default() });
-    widget.frame(Vec::new());
-    assert!(["AVG", "HOT", "MAX", "COOL", "MIN"].iter().all(|head| widget.shows(head)));
-}
-
-#[test]
-fn the_defaults_show_avg_hot_and_max() {
-    let mut widget = Harness::new(Config::default());
-    widget.frame(Vec::new());
-    assert!(widget.shows("AVG") && widget.shows("HOT") && widget.shows("MAX"));
-    assert!(!widget.shows("COOL") && !widget.shows("MIN"));
-}
-
-#[test]
-fn live_applies_to_the_compact_view_too() {
-    let columns = shown(true, true, true, true);
-    let mut widget = Harness::new(Config { window_seconds: LIVE, compact: true, columns, ..Config::default() });
-    widget.frame(Vec::new());
-    assert!(widget.shows("AVG") && widget.shows("HOT") && widget.shows("COOL"));
-    assert!(!widget.shows("MAX") && !widget.shows("MIN"));
-}
-
-#[test]
-fn live_drops_the_redundant_peak_clock_but_keeps_power() {
-    let config = Config { window_seconds: LIVE, expanded: vec!["cpu".into()], ..Config::default() };
-    let mut widget = Harness::new(config);
-    widget.frame(Vec::new());
-    assert!(widget.shows("CLOCK") && widget.shows("POWER"));
-    assert!(!widget.shows("LOW") && !widget.shows("PEAK"));
-}
-
-#[test]
-fn limited_access_offers_a_way_to_elevate() {
-    let mut widget = Harness::new(Config::default());
-    widget.monitor.lock().unwrap().link = Link::Connected { elevated: false };
-    widget.frame(Vec::new());
-    widget.click((WIDTH - PAD - 48.0, TITLE_H + BANNER_H / 2.0));
-    assert!(matches!(widget.inbox.try_recv(), Ok(Command::Connect)));
-}
-
-#[test]
-fn a_tall_window_is_capped_to_the_screen_and_scrolls() {
-    let all: Vec<String> = ["cpu", "gpu0", "ram", "storage", "system"].map(String::from).to_vec();
-    let mut widget = Harness::new(Config { expanded: all, graph_open: true, ..Config::default() });
-    widget.screen_height = 800.0;
-    widget.frame(Vec::new());
-    assert!(widget.height() <= 800.0 - SCREEN_MARGIN);
-}
-
-#[test]
-fn temperatures_use_a_plain_degree_sign() {
-    let widget = Harness::new(Config::default());
-    assert_eq!(widget.app.temp(Some(52.4)).as_bytes(), [b'5', b'2', 0xC2, 0xB0]);
-    assert_eq!(widget.app.temp(None).as_bytes(), [0xE2, 0x80, 0x94]);
-}
-
-#[test]
-fn bundled_images_decode_with_the_expected_shape() {
-    let mark = logo::decode(logo::MARK);
-    assert!(mark.width > mark.height, "the title bar mark is wide");
-    assert!(mark.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0), "the mark has no background");
-
-    let icon = logo::decode(logo::ICON);
-    assert_eq!((icon.width, icon.height), (256, 256));
-}
-
-#[test]
-fn elide_keeps_short_text_and_marks_cuts() {
-    assert_eq!(elide("short", 10), "short");
-    assert_eq!(elide("a very long drive name", 8), "a very…");
-}
-
-#[test]
-fn frequencies_switch_units_at_a_gigahertz() {
-    assert_eq!(frequency(Some(5520.0)), "5.52 GHz");
-    assert_eq!(frequency(Some(138.4)), "138 MHz");
-    assert_eq!(frequency(None), "—");
-}
-
-#[test]
-fn stopped_fans_are_hidden_but_a_gpu_in_zero_rpm_mode_is_not() {
-    let widget = Harness::new(Config::default());
-    let mut system = widget.monitor.lock().unwrap().components[0].clone();
-
-    let mut monitor = Monitor::new(Topology::default());
-    let id = monitor.history.id("fan");
-    monitor.history.set(id, 0.0);
-    monitor.history.commit();
-    let reading = |label: &str| Extra::Reading { label: label.into(), series: id, unit: Unit::Rpm };
-    system.extras = vec![reading("Sys fan 3"), reading("Fan")];
-    assert_eq!(extra_values(&monitor, &system.extras), [("Fan".to_owned(), "0 RPM".to_owned())]);
-}
-
-
-#[test]
-fn the_default_widths_show_every_column() {
-    assert_eq!(window_width(&Config::default()), WIDTH);
-    assert_eq!(window_width(&Config { compact: true, ..Config::default() }), COMPACT_WIDTH);
-}
-
-#[test]
-fn the_core_dropdown_follows_the_columns() {
-    let config = Config { expanded: vec!["cpu".into()], columns: shown(true, true, false, true), ..Config::default() };
-    let mut widget = Harness::new(config);
-    widget.frame(Vec::new());
-    assert!(widget.shows("CLOCK") && widget.shows("PEAK") && widget.shows("LOW") && widget.shows("POWER"));
-
-    let config = Config { expanded: vec!["cpu".into()], columns: shown(true, false, false, false), ..Config::default() };
-    let mut widget = Harness::new(config);
-    widget.frame(Vec::new());
-    assert!(!widget.shows("PEAK") && !widget.shows("LOW"));
-}
-
-#[test]
-fn core_power_moves_to_cool_when_hot_is_hidden() {
-    let config = Config { expanded: vec!["cpu".into()], columns: shown(false, false, true, false), ..Config::default() };
-    let mut widget = Harness::new(config);
-    widget.frame(Vec::new());
-    assert!(widget.shows("POWER"));
-}
-
-/// Clicks the Hot, Max, Cool or Min chip in the settings panel.
-fn toggle_column(widget: &mut Harness, index: usize) {
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.click((PAD + X_NAME + 150.0 + index as f32 * 46.0 + 20.0, top + row_middle(settings::COLUMNS_ROW)));
-}
-
-#[test]
-fn toggling_columns_resizes_the_window() {
-    let mut widget = Harness::new(Config::default());
-    widget.click(full_button(6));
-    assert_eq!(widget.width(), WIDTH);
-
-    toggle_column(&mut widget, 0);
-    assert!(!widget.app.config.columns.hot);
-    assert_eq!(widget.width(), WIDTH - TEMP_STEP);
-
-    toggle_column(&mut widget, 1);
-    assert!(!widget.app.config.columns.max);
-    assert_eq!(widget.width(), WIDTH - TEMP_STEP, "room for one column is kept");
-
-    toggle_column(&mut widget, 2);
-    toggle_column(&mut widget, 3);
-    assert!(widget.app.config.columns.cool && widget.app.config.columns.min);
-    assert_eq!(widget.width(), WIDTH);
-
-    // Settings cover the table, so the headings show once they close.
-    let width = widget.width();
-    widget.click(button(6, 30.0, width, TITLE_H));
-    assert!(widget.shows("COOL") && widget.shows("MIN") && !widget.shows("HOT") && !widget.shows("MAX"));
-}
-
-#[test]
-fn column_chips_explain_themselves() {
-    let mut widget = Harness::new(Config::default());
-    widget.app.settings_open = true;
-    widget.frame(Vec::new());
-    let top = widget.height() - BOTTOM_PAD - widget.app.settings_height();
-    widget.hover((PAD + X_NAME + 150.0 + 46.0 + 20.0, top + row_middle(settings::COLUMNS_ROW)));
-    assert!(widget.drawn.iter().any(|(text, _)| text.starts_with("MAX: hottest any sensor") && text.contains("Live")));
-}
-
-#[test]
-fn hidden_columns_also_narrow_the_compact_view() {
-    let width = |columns| window_width(&Config { compact: true, columns, ..Config::default() });
-    assert_eq!(width(shown(false, true, false, false)), COMPACT_WIDTH - COMPACT_STEP);
-    assert_eq!(width(shown(true, false, false, false)), COMPACT_WIDTH - COMPACT_STEP);
-    assert_eq!(width(shown(false, false, false, false)), COMPACT_WIDTH - COMPACT_STEP, "keeps room for one column");
-    assert_eq!(width(shown(true, true, true, true)), COMPACT_WIDTH + 2.0 * COMPACT_STEP);
-
-    let mut widget = Harness::new(Config { compact: true, columns: shown(false, true, false, false), ..Config::default() });
-    assert_eq!(widget.width(), COMPACT_WIDTH - COMPACT_STEP);
-    widget.frame(Vec::new());
-    assert!(!widget.shows("HOT") && widget.shows("MAX"));
-}
-
-#[test]
-fn live_takes_no_room_for_max_and_min() {
-    for compact in [false, true] {
-        let live = Config { compact, window_seconds: LIVE, columns: shown(true, true, true, true), ..Config::default() };
-        let narrow = Config { compact, columns: shown(true, false, true, false), ..Config::default() };
-        assert_eq!(window_width(&live), window_width(&narrow));
-    }
-}
-
-#[test]
-fn the_column_help_lists_only_the_columns_shown() {
-    let config = Config { columns: shown(false, true, true, false), ..Config::default() };
-    let widget = Harness::new(config);
-    let help = widget.app.column_help(&widget.app.columns());
-    assert!(help.contains("AVG:") && help.contains("MAX:") && help.contains("COOL:"));
-    assert!(!help.contains("HOT:") && !help.contains("MIN:"));
-}
-
-#[test]
-fn old_column_choices_are_not_read_with_their_new_meaning() {
-    let old: Config = serde_json::from_str(r#"{"columns":{"min":true,"max":false}}"#).unwrap();
-    assert_eq!(old.columns, config::Columns::default());
-}
+// Every layout.
 
 /// Column choices worth laying out: all, the defaults, none, and the coolest only.
 const COLUMN_SETS: [(bool, bool, bool, bool); 4] =
@@ -905,11 +1455,11 @@ fn assert_tidy(widget: &Harness, case: &str) {
     let width = widget.width();
     let drawn: Vec<_> = widget.drawn.iter().filter(|(text, _)| !text.trim().is_empty()).collect();
     for (text, rect) in &drawn {
-        assert!(rect.left() >= PAD / 2.0 && rect.right() <= width - PAD / 2.0, "{case}: {text:?} reaches the edge of a {width} wide window");
+        assert!(rect.left() >= 7.0 && rect.right() <= width - 7.0, "{case}: {text:?} reaches the edge of a {width} wide window");
     }
     for (index, (a, a_rect)) in drawn.iter().enumerate() {
         for (b, b_rect) in &drawn[index + 1..] {
-            assert!(!a_rect.intersects(*b_rect), "{case}: {a:?} overlaps {b:?}");
+            assert!(!a_rect.intersects(*b_rect), "{case}: {a:?} at {a_rect:?} overlaps {b:?} at {b_rect:?}");
         }
     }
 }
@@ -919,270 +1469,39 @@ type Situation = (&'static str, fn(&mut Monitor));
 
 #[test]
 fn every_layout_fits_its_text() {
-    let notices: [Situation; 4] = [
-        ("healthy", |m| m.link = Link::Connected { elevated: true }),
+    let situations: [Situation; 5] = [
+        ("healthy", |_| {}),
         ("no admin", |m| m.link = Link::Connected { elevated: false }),
-        ("no driver", |m| {
-            m.link = Link::Connected { elevated: true };
-            m.driver_missing = true;
-        }),
-        ("update", |m| {
-            m.link = Link::Connected { elevated: true };
-            m.update = UpdateState::Ready("10.10.10".into());
-        }),
+        ("no driver", |m| m.driver_missing = true),
+        ("update", |m| m.update = UpdateState::Ready("10.10.10".into())),
+        // Everything at its widest: three digits, warnings and limits.
+        ("very hot", |m| lasting(m, &sample(120.0))),
     ];
-    for compact in [false, true] {
-        for (hot, max, cool, min) in COLUMN_SETS {
-            for window_seconds in [LIVE, 300] {
-                for (notice, set_up) in notices {
-                    for seen in [None, Some("0.0.1")] {
-                        let config = Config {
+    let screens = [("compact", true, false), ("settings", false, true), ("graph", false, false)];
+    for (hot, max, cool, min) in COLUMN_SETS {
+        for window_seconds in [LIVE, 300] {
+            for (situation, set_up) in situations {
+                for seen in [None, Some("0.0.1")] {
+                    for (screen, compact, settings) in screens {
+                        let mut widget = Harness::new(Config {
                             compact,
+                            graph_open: !settings,
+                            graphed: keys(&["cpu", "gpu0", "ram", "storage", "system"]),
                             columns: shown(hot, max, cool, min),
                             window_seconds,
-                            expanded: vec!["cpu".into(), "system".into()],
+                            expanded: keys(&["cpu", "system"]),
                             seen_version: seen.map(str::to_owned),
                             ..Config::default()
-                        };
-                        // The full view is checked with settings open, then with the graph.
-                        for settings in if compact { vec![false] } else { vec![true, false] } {
-                            let config = Config { graph_open: !compact && !settings, ..config.clone() };
-                            let mut widget = Harness::new(config);
-                            set_up(&mut widget.monitor.lock().unwrap());
-                            widget.app.settings_open = settings;
-                            widget.frame(Vec::new());
-                            widget.frame(Vec::new());
-                            let case = format!(
-                                "compact {compact}, settings {settings}, columns {hot} {max} {cool} {min}, {window_seconds}s, {notice}, seen {seen:?}"
-                            );
-                            assert_tidy(&widget, &case);
-                        }
+                        });
+                        widget.app.settings_open = settings;
+                        widget.after(set_up);
+                        widget.frame(Vec::new());
+                        let case =
+                            format!("{screen}, columns {hot} {max} {cool} {min}, {window_seconds}s, {situation}, seen {seen:?}");
+                        assert_tidy(&widget, &case);
                     }
                 }
             }
         }
     }
-}
-
-#[test]
-fn the_compact_title_clears_the_buttons_at_every_width() {
-    for (hot, max, cool, min) in COLUMN_SETS {
-        let config = Config { compact: true, columns: shown(hot, max, cool, min), ..Config::default() };
-        let mut widget = Harness::new(config);
-        widget.frame(Vec::new());
-        let title = widget.drawn.iter().find(|(text, _)| text == "Thermal Eye").unwrap().1;
-        let (side, gap, buttons) = (26.0, 6.0, 4.0);
-        let first_button = widget.width() - PAD - buttons * side - (buttons - 1.0) * gap;
-        assert!(title.right() + gap <= first_button, "columns {hot} {max} {cool} {min}: the title runs under the buttons");
-    }
-}
-
-/// Centre of the heat ring on a component row.
-fn ring_at(index: usize) -> (f32, f32) {
-    (PAD + X_RING, row_y(index))
-}
-
-#[test]
-fn hovering_a_ring_shows_its_warning_and_danger_levels() {
-    let mut widget = Harness::new(Config::default());
-    let (warn, critical) = {
-        let monitor = widget.monitor.lock().unwrap();
-        (monitor.components[0].warn, monitor.components[0].critical)
-    };
-    let expected = widget.app.limits_help(warn, critical);
-    assert_eq!(expected, format!("Warning from {warn:.0}°\nDanger from {critical:.0}°"));
-
-    widget.hover(ring_at(0));
-    assert!(widget.shows(&expected));
-}
-
-#[test]
-fn ring_levels_follow_the_temperature_unit() {
-    let mut widget = Harness::new(Config { fahrenheit: true, ..Config::default() });
-    assert_eq!(widget.app.limits_help(85.0, 95.0), "Warning from 185°\nDanger from 203°");
-    widget.hover(ring_at(0));
-    assert!(widget.drawn.iter().any(|(text, _)| text.starts_with("Warning from") && text.contains("°")));
-}
-
-#[test]
-fn the_ring_tooltip_only_appears_over_the_ring() {
-    let mut widget = Harness::new(Config::default());
-    widget.hover((PAD + X_AVG + 30.0, row_y(0)));
-    assert!(!widget.drawn.iter().any(|(text, _)| text.starts_with("Warning from")));
-}
-
-#[test]
-fn clicking_the_ring_still_opens_the_row() {
-    let mut widget = Harness::new(Config::default());
-    widget.click(ring_at(0));
-    assert_eq!(widget.app.config.expanded, ["cpu"]);
-}
-
-#[test]
-fn the_ring_tooltip_sits_by_the_ring() {
-    let mut widget = Harness::new(Config::default());
-    let (x, y) = ring_at(0);
-    widget.hover((x, y));
-    let tooltip = widget.drawn.iter().find(|(text, _)| text.starts_with("Warning from")).expect("no tooltip").1;
-    assert!((tooltip.left() - x).abs() < 40.0, "tooltip starts at x {}, ring is at {x}", tooltip.left());
-    assert!(tooltip.top() > y && tooltip.top() - y < 40.0, "tooltip starts at y {}, ring is at {y}", tooltip.top());
-}
-
-#[test]
-fn settings_take_over_the_window_until_done() {
-    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
-    widget.click(full_button(6));
-    assert!(widget.shows("SETTINGS") && widget.shows("Temperature unit"));
-    assert!(!widget.shows("AVG") && !widget.shows("Ryzen 9 9950X3D"), "the table is covered");
-    assert!(!widget.shows("Average"), "and so is the graph");
-    let banner = if widget.shows("Starting sensors…") { BANNER_H } else { 0.0 };
-    let expected = TITLE_H + banner + HEADER_H + widget.app.settings_height() + BOTTOM_PAD;
-    assert_eq!(widget.height(), expected, "the window fits the settings alone");
-
-    let done = (widget.width() - PAD - 32.0, TITLE_H + banner + HEADER_H / 2.0);
-    widget.click(done);
-    assert!(!widget.app.settings_open);
-    assert!(widget.shows("AVG") && widget.shows("Ryzen 9 9950X3D") && widget.shows("Average"));
-}
-
-#[test]
-fn the_graph_key_names_only_the_lines_shown() {
-    let key = |config: Config| {
-        let mut widget = Harness::new(Config { graph_open: true, ..config });
-        widget.frame(Vec::new());
-        widget.drawn.iter().find(|(text, _)| text.contains("Solid") || text.contains("Faded") || text.contains("Dashed")).map(|(text, _)| text.clone())
-    };
-    assert_eq!(key(Config::default()).as_deref(), Some("Solid: high    Dashed: usage"));
-
-    let all = config::Metrics { high: true, avg: true, usage: true };
-    assert_eq!(key(Config { metrics: all.clone(), ..Config::default() }).as_deref(), Some("Solid: high    Faded: average    Dashed: usage"));
-
-    let avg_only = config::Metrics { high: false, avg: true, usage: false };
-    assert_eq!(key(Config { metrics: avg_only, ..Config::default() }), None, "one kind of line needs no key");
-    assert_eq!(key(Config { metrics: all, graphed: Vec::new(), ..Config::default() }), None, "nothing graphed, no key");
-}
-
-#[test]
-fn the_settings_button_also_closes_them() {
-    let mut widget = Harness::new(Config::default());
-    widget.click(full_button(6));
-    widget.click(full_button(6));
-    assert!(!widget.app.settings_open);
-    assert!(widget.shows("AVG"));
-}
-
-#[test]
-fn switching_to_compact_leaves_settings() {
-    let mut widget = Harness::new(Config::default());
-    widget.click(full_button(6));
-    widget.click(full_button(2));
-    assert!(widget.app.config.compact && !widget.app.settings_open);
-    widget.click(button(2, 26.0, widget.width(), COMPACT_TITLE_H));
-    assert!(widget.shows("AVG"), "back to the table, not the settings");
-}
-
-const GRAPH_TIP: &str = "Click the dot at the end of a row to add it to the graph, and again to take it off.";
-
-#[test]
-fn the_graph_explains_its_dots_until_dismissed() {
-    let mut widget = Harness::new(Config::default());
-    assert!(!widget.shows(GRAPH_TIP), "only with the graph open");
-    widget.click(full_button(4));
-    assert!(widget.shows(GRAPH_TIP));
-    let with_tip = widget.height();
-
-    widget.click((widget.width() - PAD - 10.0, widget.height() - BOTTOM_PAD - GRAPH_TIP_H / 2.0));
-    assert!(widget.app.config.graph_tip_dismissed);
-    assert!(!widget.shows(GRAPH_TIP));
-    assert_eq!(widget.height(), with_tip - GRAPH_TIP_H, "the window shrinks back");
-}
-
-#[test]
-fn a_dismissed_graph_tip_stays_gone() {
-    let config = Config { graph_open: true, graph_tip_dismissed: true, ..Config::default() };
-    let mut widget = Harness::new(config.clone());
-    widget.frame(Vec::new());
-    assert!(!widget.shows(GRAPH_TIP));
-
-    let saved: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-    assert!(saved.graph_tip_dismissed, "kept with the other settings");
-}
-
-#[test]
-fn using_a_dot_also_dismisses_the_graph_tip() {
-    let mut widget = Harness::new(Config { graph_open: true, graphed: Vec::new(), ..Config::default() });
-    assert!(widget.shows(GRAPH_TIP));
-    let with_tip = widget.height();
-
-    widget.click((dot_x(), row_y(1)));
-    assert_eq!(widget.app.config.graphed, ["gpu0"]);
-    assert!(widget.app.config.graph_tip_dismissed);
-    assert!(!widget.shows(GRAPH_TIP));
-    assert_eq!(widget.height(), with_tip - GRAPH_TIP_H);
-}
-
-#[test]
-fn sensor_access_heads_the_settings() {
-    let mut widget = Harness::new(Config::default());
-    widget.click(full_button(6));
-    let label = |text: &str| widget.drawn.iter().find(|(drawn, _)| drawn == text).unwrap().1.top();
-    let access = label("Sensor access");
-    for other in ["Temperature unit", "Show components", "Show columns", "Start with Windows", "Check for updates", "Diagnostics"] {
-        assert!(access < label(other), "Sensor access should come before {other}");
-    }
-}
-
-/// Text drawn in the name column of component and sensor rows, which the extra
-/// readings under a component do not use.
-fn name_texts(widget: &Harness) -> Vec<(String, Rect)> {
-    let monitor = widget.monitor.clone();
-    let monitor = monitor.lock().unwrap();
-    let mut rows = Vec::new();
-    let mut top = TITLE_H + HEADER_H;
-    for item in widget.app.items(&monitor) {
-        if matches!(item, Item::Component(_) | Item::Sensor { .. }) {
-            rows.push(Rect::from_min_max(pos2(0.0, top), pos2(PAD + X_RING, top + item.height())));
-        }
-        top += item.height();
-    }
-    let in_names = |rect: &Rect| rows.iter().any(|row| row.contains(rect.center()));
-    widget.drawn.iter().filter(|(_, rect)| in_names(rect)).cloned().collect()
-}
-
-#[test]
-fn names_stop_well_short_of_the_ring() {
-    let all: Vec<String> = ["cpu", "gpu0", "ram", "storage", "system"].map(String::from).to_vec();
-    let mut widget = Harness::new(Config { expanded: all, ..Config::default() });
-    {
-        let mut monitor = widget.monitor.lock().unwrap();
-        monitor.components[1].subtitle = "A graphics card with an extremely long product name".into();
-        monitor.components[3].rows[1].label = "A drive with a really very long model name".into();
-    }
-    widget.frame(Vec::new());
-
-    let limit = PAD + NAME_END;
-    let ring_left = PAD + X_RING - RING_RADIUS - 2.25;
-    assert!(ring_left - limit >= 12.0, "the gap before the ring is only {}", ring_left - limit);
-    let names = name_texts(&widget);
-    assert!(names.iter().any(|(text, _)| text.starts_with("2 × A-DATA")), "RAM subtitle missing");
-    assert!(names.iter().any(|(text, _)| text.starts_with("A graphics card") && text.ends_with('…')));
-    for (text, rect) in &names {
-        assert!(rect.right() <= limit + 0.5, "{text:?} ends at {}, past {limit}", rect.right());
-    }
-}
-
-#[test]
-fn fit_text_only_shortens_what_does_not_fit() {
-    let widget = Harness::new(Config::default());
-    let ctx = widget.ctx.clone();
-    let _ = ctx.run_ui(Default::default(), |ui| {
-        let font = body(11.0);
-        assert_eq!(fit_text(ui, "RX 9070 XT", &font, 160.0), "RX 9070 XT");
-        let long = "2 × A-DATA AX5U6000C3032G-BLABK";
-        let shown = fit_text(ui, long, &font, 120.0);
-        assert!(shown.ends_with('…') && shown.len() < long.len());
-        assert!(text_width(ui, &shown, &font) <= 120.0);
-        let one_more = format!("{}…", long.chars().take(shown.chars().count()).collect::<String>().trim_end());
-        assert!(text_width(ui, &one_more, &font) > 120.0, "{shown:?} could have kept another character");
-    });
 }

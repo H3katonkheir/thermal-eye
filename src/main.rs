@@ -4,6 +4,7 @@ mod app;
 mod autostart;
 mod bridge;
 mod config;
+mod controls;
 mod diagnostics;
 mod driver;
 mod graph;

@@ -24,9 +24,12 @@ crashes and hangs the helper to see it replaced, and uninstalls.
 
 | Path | Purpose |
 | --- | --- |
-| `src/app.rs` | The widget: chrome, banners, table, compact view |
+| `src/app.rs` | The widget: title bar, notices, graph panel, window size |
+| `src/app_table.rs` | The table, and what an opened row shows |
 | `src/app_settings.rs` | The settings panel |
 | `src/graph.rs` | History plot |
+| `src/controls.rs` | Buttons, switches and other things to click |
+| `src/theme.rs` | Colours, type sizes, icons and drawing helpers |
 | `src/tray.rs` | The temperature in the notification area |
 | `src/model.rs` | Turns the raw sensor list into components |
 | `src/history.rs` | Time series and statistics |
@@ -63,6 +66,20 @@ The helper runs as administrator without a prompt, which sets some firm limits:
 ## Working on the UI
 
 The UI tests run the real widget headlessly and click through it, in `src/app_tests.rs`.
+One of them checks that no text overlaps or leaves the window, in every layout.
+
+A few rules keep the look together:
+
+- **Colour means something.** Amber and red are only for what is too warm or wrong, with
+  words or an icon beside them once it lasts. The other colours belong to lines on the graph.
+- **Every sensor has its own limit,** which `src/model.rs` takes from the hardware or its
+  maker. Where neither gives one it is `typical`, and the UI says "about". Rows and the tray
+  go by the sensor closest to its limit, which is not always the hottest.
+- **Colours and sizes come from `src/theme.rs`.** Text there is readable (4.5:1 or better)
+  on every background, and the component colours stay apart with any kind of colour vision.
+- **Controls come from `src/controls.rs`,** which gives each a name for screen readers and
+  an outline when reached with Tab. Text that is only painted needs `read_out` or
+  `describe` to be heard.
 
 To run the app without elevating each time, capture real data once from an elevated
 prompt and replay it:

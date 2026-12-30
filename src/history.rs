@@ -8,6 +8,8 @@ pub type SeriesId = usize;
 const FINE_SAMPLES: usize = 3600;
 const COARSE_SAMPLES: usize = 1440;
 const COARSE_SECONDS: u32 = 60;
+/// Samples that a reading has to last for.
+const SETTLE_SAMPLES: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -53,6 +55,8 @@ impl Accumulator {
 pub struct Series {
     fine: VecDeque<f32>,
     coarse: VecDeque<Bucket>,
+    /// The newest samples once more, which clearing the history leaves alone.
+    recent: VecDeque<f32>,
     open_bucket: Accumulator,
     open_samples: u32,
     /// Samples and buckets ever received, including ones since dropped.
@@ -67,6 +71,10 @@ impl Series {
         }
         self.fine.push_back(value);
         self.fine_total += 1;
+        if self.recent.len() == 2 * SETTLE_SAMPLES - 1 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(value);
 
         self.open_bucket.add(value, value, value);
         self.open_samples += 1;
@@ -87,6 +95,19 @@ impl Series {
 
     pub fn latest(&self) -> Option<f32> {
         self.fine.back().copied().filter(|v| !v.is_nan())
+    }
+
+    /// The highest that the average of ten samples came to over the last ten seconds.
+    /// It takes that long to follow a jump, and as long to forget it.
+    pub fn sustained(&self) -> Option<f32> {
+        let recent: Vec<f32> = self.recent.iter().copied().collect();
+        let averages = recent.windows(SETTLE_SAMPLES).map(|window| window.iter().sum::<f32>() / SETTLE_SAMPLES as f32);
+        averages.filter(|average| !average.is_nan()).max_by(f32::total_cmp)
+    }
+
+    /// Seconds spent at `value` or above in the last hour.
+    pub fn seconds_from(&self, value: f32) -> usize {
+        self.fine.iter().filter(|sample| **sample >= value).count()
     }
 
     /// True once the sensor has produced at least one real reading.
@@ -113,18 +134,6 @@ impl Series {
         Stats { now: self.latest(), low: total.low, high: total.high, avg: total.avg() }
     }
 
-    /// Which group of samples, counted since the series began, the first of
-    /// `points` stands for. It goes up by one each time the graph slides along a point.
-    pub fn first_point(&self, seconds: u32, max_points: usize) -> i64 {
-        let (total, window) = if seconds as usize <= FINE_SAMPLES {
-            (self.fine_total, seconds as usize)
-        } else {
-            (self.coarse_total, (seconds / COARSE_SECONDS) as usize)
-        };
-        let grouping = Grouping::new(total, window, max_points);
-        grouping.newest as i64 - (grouping.count as i64 - 1)
-    }
-
     /// Evenly spaced values across the window, oldest first, `NaN` where there is
     /// no data. `peak` keeps the highest sample of each span instead of the mean.
     pub fn points(&self, seconds: u32, max_points: usize, peak: bool) -> Vec<f32> {
@@ -145,7 +154,9 @@ impl Series {
 /// of that count rather than being measured back from the newest sample, so a
 /// finished group never changes and the graph slides instead of changing shape.
 fn resample(samples: &[f32], total: u64, window: usize, max_points: usize, peak: bool) -> Vec<f32> {
-    let Grouping { size: group, count, newest: newest_group } = Grouping::new(total, window, max_points);
+    let group = window.div_ceil(max_points.max(1)).max(1) as u64;
+    let count = (window as u64 / group).max(2);
+    let newest_group = total.saturating_sub(1) / group;
     let first_held = total - samples.len() as u64;
 
     (0..count)
@@ -162,24 +173,6 @@ fn resample(samples: &[f32], total: u64, window: usize, max_points: usize, peak:
             if peak { span.high.unwrap_or(f32::NAN) } else { span.avg().unwrap_or(f32::NAN) }
         })
         .collect()
-}
-
-/// How a window of samples is split into points.
-struct Grouping {
-    /// Samples per point.
-    size: u64,
-    /// Points across the window.
-    count: u64,
-    /// Number of the group holding the newest sample.
-    newest: u64,
-}
-
-impl Grouping {
-    fn new(total: u64, window: usize, max_points: usize) -> Self {
-        let size = window.div_ceil(max_points.max(1)).max(1) as u64;
-        let count = (window as u64 / size).max(2);
-        Self { size, count, newest: total.saturating_sub(1) / size }
-    }
 }
 
 #[derive(Default)]
@@ -224,9 +217,26 @@ impl History {
         &self.series[id]
     }
 
-    pub fn clear(&mut self) {
-        for series in &mut self.series {
-            *series = Series::default();
+    /// Starts over from the newest sample, which stays so that readings do not drop
+    /// out. Returns the history as it was, in case that was a mistake.
+    pub fn clear(&mut self) -> Vec<Series> {
+        let start_over = |series: &mut Series| {
+            let mut fresh = Series { recent: series.recent.clone(), ..Series::default() };
+            if let Some(newest) = fresh.recent.pop_back() {
+                fresh.push(newest);
+            }
+            std::mem::replace(series, fresh)
+        };
+        self.series.iter_mut().map(start_over).collect()
+    }
+
+    /// Puts back what `clear` returned, followed by the samples received since.
+    pub fn restore(&mut self, cleared: Vec<Series>) {
+        for (series, old) in self.series.iter_mut().zip(cleared) {
+            // The first sample is the one that stayed.
+            let stayed = usize::from(!old.fine.is_empty());
+            let since = std::mem::replace(series, old);
+            since.fine.into_iter().skip(stayed).for_each(|value| series.push(value));
         }
     }
 }
@@ -316,20 +326,32 @@ mod tests {
     }
 
     #[test]
-    fn the_first_point_moves_on_by_one_as_the_graph_slides() {
-        // 999 samples leave the newest group of two half full.
-        let mut series = filled(&[1.0; 999]);
-        let before = series.first_point(900, 588);
-        series.push(1.0);
-        assert_eq!(series.first_point(900, 588), before, "half a group is not a new point");
-        series.push(1.0);
-        assert_eq!(series.first_point(900, 588), before + 1);
-    }
-
-    #[test]
     fn long_windows_keep_their_shape_as_samples_arrive() {
         assert_slides(900, false);
         assert_slides(900, true);
+    }
+
+    #[test]
+    fn a_cleared_history_can_be_put_back_with_what_came_since() {
+        let mut history = History::default();
+        let id = history.id("a");
+        let sample = |history: &mut History, value: f32| {
+            history.set(id, value);
+            history.commit();
+        };
+        (0..60).for_each(|_| sample(&mut history, 90.0));
+        sample(&mut history, 50.0);
+
+        let cleared = history.clear();
+        let stats = history.series(id).stats(300);
+        assert_eq!((stats.now, stats.high), (Some(50.0), Some(50.0)), "the newest reading stays");
+        sample(&mut history, 40.0);
+        history.restore(cleared);
+
+        let stats = history.series(id).stats(300);
+        assert_eq!((stats.now, stats.high), (Some(40.0), Some(90.0)));
+        assert_eq!(history.series(id).stats(6 * 3600).low, Some(40.0), "the minute being gathered goes on");
+        assert_eq!(history.series(id).fine_total, 62, "nothing counts twice");
     }
 
     #[test]

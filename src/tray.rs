@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    ITaskbarList, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
-    TaskbarList,
+    ITaskbarList, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -36,7 +36,7 @@ use windows::core::{PCWSTR, w};
 use crate::app::ThermalEye;
 use crate::config::{self, Config};
 use crate::model::{Link, Monitor};
-use crate::theme::{TITLE_BG, heat_text};
+use crate::theme::{Heat, SURFACE};
 
 /// Clicks on the icon arrive as this message.
 const ICON_EVENT: u32 = WM_APP + 1;
@@ -44,6 +44,8 @@ const ICON_EVENT: u32 = WM_APP + 1;
 const REFRESH: u32 = WM_APP + 2;
 /// Removes the icon and ends the thread. Sent as the app closes.
 const QUIT: u32 = WM_APP + 3;
+/// The widget went out of sight for the first time, so say where to find it.
+const EXPLAIN: u32 = WM_APP + 4;
 const TICK: Duration = Duration::from_secs(1);
 const MENU_OPEN: usize = 1;
 const MENU_EXIT: usize = 2;
@@ -53,8 +55,6 @@ const FONT: PCWSTR = w!("Segoe UI");
 /// Average character widths to try, as percentages of the font size, from the
 /// font's own proportions to fairly condensed.
 const NARROWING: [i32; 4] = [0, 44, 40, 36];
-/// Longest tooltip the shell accepts, less its terminating zero.
-const TIP_LIMIT: usize = 127;
 
 /// What the tray thread needs to know from the settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +135,16 @@ impl Tray {
         true
     }
 
+    /// The icon is all that is left of the widget when it is minimised or hidden.
+    pub fn is_only_way_back(&self, config: &Config) -> bool {
+        config.hide_taskbar_button && self.icon_shown.load(Ordering::Relaxed)
+    }
+
+    /// Shows a Windows notification on how to bring the widget back.
+    pub fn explain(&self) {
+        let _ = unsafe { PostMessageW(Some(to_hwnd(self.window)), EXPLAIN, WPARAM(0), LPARAM(0)) };
+    }
+
     /// Passes on setting changes, called every frame.
     pub fn sync(&self, config: &Config) {
         let next = Settings::of(config);
@@ -173,8 +183,9 @@ struct Drawn {
     handle: HICON,
 }
 
-/// The hottest current reading among the components on show, in the chosen unit.
-/// Its colour follows the limits of the component it came from, as in the table.
+/// The temperature that matters most among the components on show, in the chosen unit:
+/// that of the sensor closest to its limit once one is past its warning, as in the
+/// table, and otherwise the highest.
 fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
     // A stale number looks exactly like a live one, so show none (the plain icon)
     // until the feed is connected and sending fresh values. While it is starting,
@@ -188,20 +199,28 @@ fn reading(monitor: &Monitor, settings: &Settings) -> Reading {
         };
         return Reading { face: None, tip: format!("Thermal Eye\n{status}") };
     }
-    let mut hottest: Option<(f32, Color32)> = None;
+    let temp = |celsius: f32| ThermalEye::format_temp(settings.fahrenheit, celsius);
+    let mut first: Option<((f32, f32), Heat)> = None;
     let mut tip = String::from("Thermal Eye");
     let shown = monitor.components.iter().filter(|c| !config::contains(&settings.hidden, &c.key));
     for component in shown {
-        let Some(now) = monitor.latest(component.high) else { continue };
-        tip.push_str(&format!("\n{} {}", component.title, ThermalEye::format_temp(settings.fahrenheit, now)));
-        if hottest.is_none_or(|(high, _)| now > high) {
-            hottest = Some((now, heat_text(now, component.warn, component.critical)));
+        let Some(highest) = monitor.latest(component.high) else { continue };
+        let (urgency, heat) = match monitor.trouble(component) {
+            Some(sensor) => {
+                let limit = ThermalEye::format_limit(settings.fahrenheit, sensor.limit);
+                tip.push_str(&format!("\n{} {}, {limit}", component.title, temp(sensor.celsius)));
+                ((sensor.closeness(), sensor.celsius), Heat::of_trouble(&sensor))
+            }
+            None => {
+                tip.push_str(&format!("\n{} {}", component.title, temp(highest)));
+                ((0.0, highest), Heat::Normal)
+            }
+        };
+        if first.is_none_or(|(most, _)| urgency > most) {
+            first = Some((urgency, heat));
         }
     }
-    let face = hottest.map(|(value, color)| {
-        let text = ThermalEye::format_temp(settings.fahrenheit, value);
-        (text.trim_end_matches('°').to_owned(), color)
-    });
+    let face = first.map(|((_, celsius), heat)| (temp(celsius).trim_end_matches('°').to_owned(), heat.color()));
     Reading { face, tip }
 }
 
@@ -269,18 +288,26 @@ impl State {
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         data.uCallbackMessage = ICON_EVENT;
         data.hIcon = self.icon.as_ref().map(|drawn| drawn.handle).unwrap_or_default();
-        for (slot, unit) in data.szTip.iter_mut().zip(next.tip.encode_utf16().take(TIP_LIMIT)) {
-            *slot = unit;
+        if self.shown.is_none() {
+            // Windows goes on using the first text as the icon's name, so that is only the app's.
+            // While Explorer is busy, as at sign-in, this may work and still report a failure.
+            copy_text("Thermal Eye", &mut data.szTip);
+            let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
         }
-        let action = if self.shown.is_some() { NIM_MODIFY } else { NIM_ADD };
-        // Adding fails while Explorer is still starting, as at sign-in. The next
-        // tick tries again.
-        if unsafe { Shell_NotifyIconW(action, &data) }.as_bool() {
-            self.shown = Some(next);
-        } else if action == NIM_MODIFY {
-            self.shown = None;
-        }
+        // This only works if there is an icon. If not, the next tick tries again.
+        copy_text(&next.tip, &mut data.szTip);
+        self.shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool().then_some(next);
         self.icon_shown.store(self.shown.is_some(), Ordering::Relaxed);
+    }
+
+    fn explain(&self) {
+        let mut data = self.data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_RESPECT_QUIET_TIME;
+        copy_text("Thermal Eye is in the tray", &mut data.szInfoTitle);
+        let text = "Click the temperature by the clock to bring it back. If you can't see it, look under ^.";
+        copy_text(text, &mut data.szInfo);
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     /// Hides the widget's taskbar button while set to and the icon is there to bring
@@ -325,6 +352,13 @@ impl State {
             let _ = unsafe { DestroyIcon(drawn.handle) };
         }
     }
+}
+
+/// Fills a shell text field, shortened if need be so that it still ends with a zero.
+fn copy_text(text: &str, field: &mut [u16]) {
+    let room = field.len() - 1;
+    field.fill(0);
+    field.iter_mut().zip(text.encode_utf16().take(room)).for_each(|(slot, unit)| *slot = unit);
 }
 
 fn create_window() -> Option<HWND> {
@@ -376,8 +410,9 @@ fn taskbar_created() -> u32 {
 unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_TIMER | REFRESH => with_state(State::refresh),
+        EXPLAIN => with_state(|state| state.explain()),
         ICON_EVENT => match lparam.0 as u32 {
-            WM_LBUTTONUP => open_main_window(),
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => open_main_window(),
             WM_RBUTTONUP => show_menu(window),
             _ => {}
         },
@@ -495,9 +530,9 @@ fn tile(text: &str, color: Color32, size: i32) -> Option<Vec<u8>> {
             let mix = |back: u8, front: u8| (back as f32 + (front as f32 - back as f32) * ink).round() as u8;
             let alpha = tile.max(ink);
             pixels.extend([
-                mix(TITLE_BG.b(), color.b()),
-                mix(TITLE_BG.g(), color.g()),
-                mix(TITLE_BG.r(), color.r()),
+                mix(SURFACE.b(), color.b()),
+                mix(SURFACE.g(), color.g()),
+                mix(SURFACE.r(), color.r()),
                 (alpha * 255.0).round() as u8,
             ]);
         }

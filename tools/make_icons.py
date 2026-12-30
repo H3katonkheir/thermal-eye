@@ -14,7 +14,7 @@ from PIL import Image, ImageChops, ImageDraw
 from scipy import ndimage
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
-TILE = (0x17, 0x17, 0x23, 255)   # The widget's title bar colour.
+TILE = (0x17, 0x17, 0x23, 255)   # Dark, like the widget.
 ICON_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 BLACK_BELOW = 14                 # Brightness counted as background.
 EDGE_PIXELS = 3                  # Width of the anti-aliased rim to recover.

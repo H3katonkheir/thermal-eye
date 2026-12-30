@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" width="602" alt="Thermal Eye showing temperatures and usage for each component, above a history graph">
+  <img src="assets/screenshot.png" width="524" alt="Thermal Eye showing the temperatures and usage of each component, above a history graph">
 </p>
 
 ## What it does
@@ -22,26 +22,29 @@
 - **Every component in one place:** average temperature, the hottest and coolest
   sensors now and over time, and current usage, for your CPU, graphics card, RAM,
   drives and motherboard. Each drive also shows its used and free space.
-- **History graph:** use the dot at the end of a row to plot it, from whole components
-  down to a single core or sensor, over anything from the last minute to the last 24 hours.
-- **Every core:** open the CPU row to see each core's clock, power, peak, low and usage,
-  grouped by die.
+- **History graph:** click the circle at the end of a row to put it on the graph, from
+  whole components down to a single core or sensor, over anything from the last minute to
+  the last 24 hours. Point at the graph to read out any moment.
+- **Every core:** open the CPU row to see how busy each core is, with its clock, and its
+  power or temperature, grouped by die.
 - **Compact view:** a small window that stays out of the way, and can stay on top.
-- **In the tray:** the hottest reading sits by the clock, coloured the same way, with
-  every component in its tooltip. Click it to bring the window back. Windows hides new
-  tray icons at first, so look under **^**, and drag it out to keep it in view. Turn it
-  off with **Temperature in tray** in Settings. While the icon is there, the window keeps
-  off the taskbar; turn **Hide taskbar button** off to give it a button too. With
-  **Close to tray** on, the close button hides the window instead, and **Exit** in the
-  icon's menu quits. **Start minimised** opens it out of the way at launch.
-- **Warnings at a glance:** readings turn amber or red as they near each part's limits.
-  Hover over a component's ring to see where those limits are.
+- **In the tray:** the highest reading sits by the clock, with every component in its
+  tooltip. A part that gets too warm takes its place, in amber or red. Click it to bring
+  the window back. Windows hides new tray icons at first, so look under **^**, and drag it
+  out to keep it in view. Turn it off with **Temperature in tray** in Settings. While the
+  icon is there, the window keeps off the taskbar; turn **Hide taskbar button** off to
+  give it a button too. With **Close to tray** on, the close button hides the window
+  instead, and **Exit** in the icon's menu quits. **Start minimised** opens it out of the
+  way at launch.
+- **Warnings at a glance:** the bar in each row fills up as a part nears its limit. If it
+  stays too warm, the row turns amber or red and names the sensor, its temperature and its
+  limit.
 - **Updates itself:** one click to install a new version.
 
 <p align="center">
-  <img src="assets/screenshot-compact.png" width="336" alt="The compact view of Thermal Eye">
+  <img src="assets/screenshot-compact.png" width="273" alt="The compact view of Thermal Eye">
   &nbsp;&nbsp;
-  <img src="assets/screenshot-cores.png" width="336" alt="The CPU row opened to show every core">
+  <img src="assets/screenshot-cores.png" width="480" alt="The CPU row opened to show the usage, clock and power of every core">
 </p>
 
 ## Installing
@@ -75,16 +78,21 @@ in case other apps use it, and can be removed the same way.
 | **Min** | The coolest any of its sensors got during the selected span |
 | **Usage** | Usage right now |
 
-The span selector, from Live to 24h, controls Max, Min and the graph together. Live has
-no span, so Max and Min are left out. Avg
-always shows; the others can be turned on or off under **Show columns** in Settings
-(Hot and Max are on at first), and the window narrows to match.
-History is kept in memory, so it starts again when the app closes.
+The bar under the temperatures shows how close the part is to its limit, going by
+whichever of its sensors is closest to its own. The gap near the end is where the warning
+starts, in the same place for every part, and the small mark is the closest it came during
+the selected span. Hover over the bar for the figures.
 
-- **CPU temperature:** Hot and Max include Tctl, the value your fans follow. Avg uses only
-  the die sensors, because Tctl can read well above them.
-- **Core temperature:** Ryzen CPUs report temperature per die rather than per core, so
-  it appears on the CCD rows, and core rows show clock, power and usage instead.
+The span selector, from Live to 24h, controls Max, Min and the graph together. Live has
+no span, so Max and Min are left out. Avg always shows; the others can be turned on or off
+under **Columns** in Settings (Hot and Max are on at first), and the window narrows to
+match. History is kept in memory, so it starts again when the app closes. To start it
+again yourself, click the bin after the spans. **Undo** takes its place for ten seconds.
+
+- **CPU temperature:** Hot and Max include Tctl, the value a Ryzen's fans follow. Avg uses
+  only the die sensors, because Tctl can read well above them.
+- **Core temperature:** Intel CPUs report one for each core. Ryzen CPUs report one for each
+  die instead, so it appears on the CCD rows, and each core shows its power.
 - **Clock speeds:** these are effective clocks, so idle cores read in MHz.
 - **Core usage:** the mean of the core's two threads, so one busy thread reads about 50%.
 - **Drive usage:** how busy the drive is reading and writing, as in Task Manager. The
@@ -93,6 +101,32 @@ History is kept in memory, so it starts again when the app closes.
   figures so that row doesn't just repeat the CPU. Boards the app has no labels for
   show generic names such as `Temperature 1`.
 - **Fans:** headers reading 0 RPM are hidden, since most have nothing plugged in.
+
+Everything also works from the keyboard: Tab moves between the controls, Space or Enter
+presses them, and Esc leaves Settings. Screen readers such as Narrator can read out every
+row.
+
+### Where the limits come from
+
+Every sensor has its own limit, because what is fine for one part is too warm for another.
+A reading turns amber from the warning and red from the limit. Once that has lasted ten
+seconds, the row names the sensor and the tray shows the part.
+
+| Part | Limit | Warning |
+| --- | --- | --- |
+| **Intel CPU** | What the CPU reports | 10° below |
+| **AMD CPU** | What AMD gives for the model, or else about 95° | 10° below |
+| **Graphics card** | About 90° for the core, 105° for the hot spot and memory | 85° and 95° |
+| **RAM** | What the module reports, or else about 85° | What it reports, from 65° up |
+| **NVMe SSD** | What the drive reports, or else about 80° | What it reports, or else 70° |
+| **SATA SSD** | About 70° | 60° |
+| **Hard disk** | About 60° | 50° |
+| **Motherboard** | About 90° | 70° |
+
+"About" marks what is usual for that kind of part, where the part doesn't say. An NVMe
+drive's extra sensors have no limit: they can sit anywhere inside, and the drive's own
+figures are for the main one. In an opened row, hover over a sensor's temperatures to see
+its limit.
 
 ## Updates
 
@@ -109,8 +143,8 @@ Open Settings (the gear icon), click **Copy details** next to **Diagnostics**, a
 it into a [new issue](https://github.com/H3katonkheir/thermal-eye/issues/new), along with
 what you expected to see.
 
-It lists your hardware, its current readings and recent log messages, so you can read it
-first. Your username and PC name are removed, and drive serial numbers are never
+It lists your hardware, its readings and limits, and recent log messages, so you can read
+it first. Your username and PC name are removed, and drive serial numbers are never
 collected. The full log is at `%LOCALAPPDATA%\ThermalEye\thermal-eye.log`.
 
 ## Privacy

@@ -5,6 +5,7 @@ const SCHEMA: &[u8] = include_bytes!("../tests/fixtures/schema.json");
 const CPU_TCTL: &str = "/amdcpu/0/temperature/2";
 const GPU_HOT_SPOT: &str = "/gpu-amd/5/temperature/7";
 const DRIVE: &str = "/nvme/3/temperature/0";
+const HARD_DISK: &str = "/hdd/1/temperature/0";
 
 fn settings() -> Settings {
     Settings { enabled: true, fahrenheit: false, hidden: Vec::new(), hide_taskbar_button: true }
@@ -14,24 +15,37 @@ fn settings() -> Settings {
 fn monitor(readings: &[(&str, f32)]) -> Monitor {
     let mut monitor = Monitor::new(Topology { cores: Vec::new(), l3: Vec::new() });
     monitor.ingest(SCHEMA);
+    monitor.ingest(&sample(readings));
+    monitor
+}
+
+fn sample(readings: &[(&str, f32)]) -> Vec<u8> {
     let schema: serde_json::Value = serde_json::from_slice(SCHEMA).unwrap();
     let ids: Vec<&str> = schema["sensors"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
     let mut values = vec![None; ids.len()];
     for (id, value) in readings {
         values[ids.iter().position(|s| s == id).unwrap()] = Some(*value);
     }
-    let line = serde_json::json!({ "t": "values", "v": values }).to_string();
-    monitor.ingest(line.as_bytes());
-    monitor
+    serde_json::json!({ "t": "values", "v": values }).to_string().into_bytes()
 }
 
 #[test]
-fn shows_the_hottest_component_in_its_colour() {
-    let monitor = monitor(&[(CPU_TCTL, 61.4), (GPU_HOT_SPOT, 72.6), (DRIVE, 40.0)]);
-    let shown = reading(&monitor, &settings());
-    let gpu = monitor.components.iter().find(|c| c.key == "gpu0").unwrap();
-    assert_eq!(shown.face, Some(("73".to_owned(), heat_text(72.6, gpu.warn, gpu.critical))));
+fn shows_the_highest_reading_while_all_is_well() {
+    let shown = reading(&monitor(&[(CPU_TCTL, 61.4), (GPU_HOT_SPOT, 72.6), (DRIVE, 40.0)]), &settings());
+    assert_eq!(shown.face, Some(("73".to_owned(), Heat::Normal.color())));
     assert_eq!(shown.tip, "Thermal Eye\nCPU 61°\nGPU 73°\nStorage 40°");
+}
+
+#[test]
+fn a_part_past_its_warning_comes_before_a_warmer_one_that_is_fine() {
+    let mut monitor = monitor(&[]);
+    let hot = sample(&[(GPU_HOT_SPOT, 80.0), (DRIVE, 45.0), (HARD_DISK, 62.0)]);
+    monitor.ingest(&hot);
+    assert_eq!(reading(&monitor, &settings()).face.unwrap().0, "80", "a moment is not enough");
+    (0..9).for_each(|_| monitor.ingest(&hot));
+    let shown = reading(&monitor, &settings());
+    assert_eq!(shown.face, Some(("62".to_owned(), Heat::Critical.color())));
+    assert_eq!(shown.tip, "Thermal Eye\nGPU 80°\nStorage 62°, limit about 60°");
 }
 
 #[test]

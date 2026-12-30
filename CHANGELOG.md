@@ -76,6 +76,8 @@
 - The tray shows a part that is too warm in place of the highest reading, which
   can be of a part that is fine. The motherboard only shows there when it is too
   warm.
+- Drives have their letters before their names, such as **C:**, and go in that order in
+  the opened Storage row. The letters also show on the graph and in warnings.
 - Each heading says whether its column is about now or the selected span.
 - The graph gives temperatures and usage a scale each, so usage lines are no
   longer dashed. Temperatures run from 20° to 100°, or further when they have to,

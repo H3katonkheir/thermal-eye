@@ -195,6 +195,19 @@ fn drives_of_the_same_model_get_a_number_and_commas_are_quoted() {
 }
 
 #[test]
+fn a_drive_keeps_its_column_whatever_its_letter_is() {
+    let mut monitor = crate::model::Monitor::new(Default::default());
+    let mut header_with = |letters| {
+        monitor.set_letters(letters);
+        monitor.ingest(include_bytes!("../tests/fixtures/schema.json"));
+        monitor.recorder.header.clone()
+    };
+    let before = header_with(Vec::new());
+    assert!(before.contains("ADATA SU630"));
+    assert_eq!(header_with(vec![('D', 0)]), before);
+}
+
+#[test]
 fn lines_are_written_as_the_region_has_them() {
     let format = |separator: &str, decimal: &str| Format::new(Some(separator.into()), Some(decimal.into()));
     assert_eq!(Format::new(None, None), format(",", "."));

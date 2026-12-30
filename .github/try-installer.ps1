@@ -56,6 +56,14 @@ try {
     Wait-Log 'Starting sensor helper: scheduled task' 30
     Wait-Log 'admin=true' 60
 
+    # Windows says here by itself which drive has which letter.
+    $letters = (Get-Partition | Where-Object DriveLetter | Sort-Object DriveLetter |
+        ForEach-Object { "$($_.DriveLetter): on $($_.DiskNumber)" }) -join ', '
+    Wait-Until {
+        $lines = @(Get-Content $log | Select-String -SimpleMatch 'Drive letters: ')
+        $letters -and $lines -and $lines[-1].Line.EndsWith("Drive letters: $letters")
+    } "The app does not have the drive letters that Windows has: $letters"
+
     # The helper crashes, while another program keeps the lock on the memory's bus to itself.
     # The memory only comes in once that is free, and nothing else waits for it.
     $lock = [Threading.Mutex]::new($false, 'Global\Access_SMBUS.HTP.Method')

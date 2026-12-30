@@ -21,7 +21,8 @@
 
 - **Every component in one place:** average temperature, the hottest and coolest
   sensors now and over time, and current usage, for your CPU, graphics card, RAM,
-  drives and motherboard. Each drive also shows its used and free space.
+  drives and motherboard. Each drive also shows its letter, and its used and
+  free space.
 - **History graph:** click the circle at the end of a row to put it on the graph, from
   whole components down to a single core or sensor, over anything from the last minute to
   the last 24 hours. Point at the graph to read out any moment.

@@ -13,6 +13,7 @@ use eframe::egui::{
 use crate::bridge::Command;
 use crate::config::{self, Config};
 use crate::controls::*;
+use crate::day::Moment;
 use crate::driver::PawnIo;
 use crate::graph::{self, Line, Measure, Plot, Threshold};
 use crate::history::Series;
@@ -250,8 +251,9 @@ pub struct ThermalEye {
     /// Just updated, and the user has not dismissed the notice yet.
     just_updated: bool,
     copied_at: Option<Instant>,
-    /// The history as it was before being cleared, for a moment.
-    cleared: Option<(Instant, Vec<Series>)>,
+    /// The history as it was before being cleared, for a moment, and when it was cleared
+    /// the time before.
+    cleared: Option<(Instant, Vec<Series>, Option<i64>)>,
     /// The row under the pointer, which the graph picks out.
     pointed: Option<String>,
     /// The notification area icon. Absent in tests.
@@ -797,9 +799,17 @@ impl ThermalEye {
 
         if history_pressed {
             match self.cleared.take() {
-                Some((_, history)) => monitor.history.restore(history),
-                None => self.cleared = Some((Instant::now(), monitor.history.clear())),
+                Some((_, history, before)) => {
+                    monitor.history.restore(history);
+                    self.config.cleared = before;
+                }
+                None => {
+                    let before = self.config.cleared.replace(Moment::now().number());
+                    self.cleared = Some((Instant::now(), monitor.history.clear(), before));
+                }
             }
+            // Or what was saved until then would be back after a restart.
+            monitor.cleared = self.config.cleared;
         }
         // The next frame is the first with another zoom.
         if first_frame || self.config.zoom != zoom {

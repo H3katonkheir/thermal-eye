@@ -8,9 +8,10 @@ use serde::Deserialize;
 use crate::day::Moment;
 use crate::driver::PawnIo;
 use crate::energy::Energy;
-use crate::history::{History, SeriesId, Stats};
+use crate::history::{History, Minute, NOTHING, SeriesId, Stats};
 use crate::letters::Letter;
 use crate::logfile;
+use crate::past::Past;
 use crate::record::{Column, Recorder};
 use crate::topology::Topology;
 
@@ -34,6 +35,7 @@ const MISSED: u64 = 5;
 /// Samples without the CPU's power before its graphics count by themselves. The first
 /// reading is always blank, because the library needs two to tell the power.
 const CPU_SILENT: u32 = 10;
+const DAY_MINUTES: i64 = 24 * 60;
 /// Samples without a CPU temperature before something must be wrong.
 const BLANK: u32 = 30;
 
@@ -321,11 +323,14 @@ struct Derived {
 }
 
 impl Derived {
-    fn compute(&self, history: &History) -> f32 {
-        let inputs = match &self.rule {
+    fn inputs(&self) -> &[SeriesId] {
+        match &self.rule {
             Rule::Max(ids) | Rule::Min(ids) | Rule::Mean(ids) | Rule::Sum(ids) => ids,
-        };
-        let values = inputs.iter().map(|&id| history.pending(id)).filter(|v| !v.is_nan());
+        }
+    }
+
+    fn compute(&self, read: impl Fn(SeriesId) -> f32) -> f32 {
+        let values = self.inputs().iter().map(|&id| read(id)).filter(|v| !v.is_nan());
         match self.rule {
             Rule::Max(_) => values.fold(f32::NAN, f32::max),
             Rule::Min(_) => values.fold(f32::NAN, f32::min),
@@ -335,6 +340,19 @@ impl Derived {
                 if count == 0 { f32::NAN } else { sum / count as f32 }
             }
         }
+    }
+
+    /// The same for a minute, of which the averages and the highest are known, but not
+    /// what came at the same time. So this takes only one input at its highest, where a
+    /// sum of all those could be more than there ever was.
+    fn compute_minute(&self, read: impl Fn(SeriesId) -> Minute) -> Minute {
+        let avg = self.compute(|id| read(id)[0]);
+        let high = match self.rule {
+            Rule::Max(_) | Rule::Min(_) => self.compute(|id| read(id)[1]),
+            Rule::Mean(_) => avg,
+            Rule::Sum(_) => avg + self.inputs().iter().map(|&id| read(id)[1] - read(id)[0]).fold(0.0, f32::max),
+        };
+        [avg, high]
     }
 }
 
@@ -366,6 +384,13 @@ pub struct Monitor {
     pub energy: Energy,
     pub history: History,
     pub recorder: Recorder,
+    /// The saved readings, until they are too long ago to matter.
+    past: Option<Past>,
+    /// When the first readings came in.
+    first: Option<Moment>,
+    /// The minute in which the user cleared the history, by its number. What was saved
+    /// until then stays away.
+    pub cleared: Option<i64>,
     pub topology: Topology,
     letters: Vec<Letter>,
     /// The storage rows without those letters, in the library's order.
@@ -400,6 +425,9 @@ impl Monitor {
             energy: Energy::default(),
             history: History::default(),
             recorder: Recorder::default(),
+            past: None,
+            first: None,
+            cleared: None,
             topology,
             letters: Vec::new(),
             drives: Vec::new(),
@@ -431,6 +459,7 @@ impl Monitor {
                     sensors.len()
                 ));
                 self.apply_schema(&hardware, &sensors);
+                self.look_back(moment);
             }
             Ok(Message::Values { v }) => {
                 // They had stopped for a while, and are back.
@@ -509,6 +538,55 @@ impl Monitor {
         self.cpu_blank = 0;
     }
 
+    /// Takes in the saved readings, for the history to go on from.
+    pub fn remember(&mut self, past: Past, now: Moment) {
+        self.past = Some(past);
+        self.look_back(now);
+    }
+
+    /// Puts the saved minutes of the last day before the history. Again when other parts
+    /// come in, because the first list can be short of what takes long to find.
+    fn look_back(&mut self, now: Moment) {
+        self.past.take_if(|_| !self.history.can_look_back());
+        let (Some(past), false) = (&self.past, self.components.is_empty()) else { return };
+        let start = self.first.unwrap_or(now).number();
+        // The clock may have been set back since.
+        let cleared = self.cleared.filter(|&cleared| cleared <= now.number()).unwrap_or(i64::MIN);
+        let known = || past.minutes().filter(|&minute| minute > cleared && minute <= start);
+        // The app may have been closed in the same minute.
+        let end = if known().any(|minute| minute == start) { start + 1 } else { start };
+        let Some(first) = known().filter(|&minute| minute >= end - DAY_MINUTES).min() else { return };
+
+        let count = self.history.count();
+        let mut minutes = vec![vec![NOTHING; (end - first) as usize]; count];
+        let saved: Vec<_> = self.recorder.headings().filter_map(|(name, id)| Some((id, past.place(&name)?))).collect();
+        for (index, minute) in (first..end).enumerate() {
+            let mut now = vec![NOTHING; count];
+            saved.iter().for_each(|&(id, place)| now[id] = past.cell(minute, place));
+            if let Some(Power { parts, cpu: Some(cpu), .. }) = &self.power
+                && now[*cpu][0].is_nan()
+            {
+                parts.iter().filter_map(|part| Some((part.series, part.inside?))).for_each(|(id, inside)| now[id] = now[inside]);
+            }
+            for rule in &self.derived {
+                // Some of these are on record themselves.
+                if now[rule.out][0].is_nan() {
+                    now[rule.out] = rule.compute_minute(|id| now[id]);
+                }
+            }
+            if let Some(power) = &self.power {
+                // Watts are joules by the second.
+                power.parts.iter().for_each(|part| now[part.energy] = now[part.series]);
+                now[power.energy] = now[power.total];
+                now[power.clock] = [1.0; 2];
+            }
+            minutes.iter_mut().zip(now).for_each(|(series, value)| series[index] = value);
+        }
+        self.history.look_back(&minutes);
+        let there = known().filter(|&minute| minute >= first).count();
+        logfile::write(format!("The history goes on from {there} saved minutes, of the last {}", end - first));
+    }
+
     pub fn set_letters(&mut self, letters: Vec<Letter>) {
         self.letters = letters;
         self.name_drives();
@@ -535,6 +613,7 @@ impl Monitor {
     }
 
     fn apply_values(&mut self, values: &[Option<f32>], now: Instant, moment: Moment) {
+        self.first.get_or_insert(moment);
         // The PC slept, or the helper was gone. The time counts, or the last five minutes
         // would go back to before that.
         let passed = self.last_values.replace(now).map_or(Duration::ZERO, |last| now - last);
@@ -565,7 +644,7 @@ impl Monitor {
             }
         }
         for rule in &self.derived {
-            self.history.set(rule.out, rule.compute(&self.history));
+            self.history.set(rule.out, rule.compute(|id| self.history.pending(id)));
         }
         let read = |id: SeriesId| Some(self.history.pending(id)).filter(|value| !value.is_nan());
         for (sensors, limit) in &self.reported {

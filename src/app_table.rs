@@ -151,7 +151,7 @@ impl ThermalEye {
                 }
                 x += width;
             }
-            self.cleared.take_if(|(at, _)| at.elapsed() > UNDO_TIME);
+            self.cleared.take_if(|(at, ..)| at.elapsed() > UNDO_TIME);
             history_pressed = if self.cleared.is_some() {
                 segment(ui, place(x, 38.0), "Undo", true)
             } else {

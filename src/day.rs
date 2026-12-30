@@ -22,6 +22,11 @@ impl Moment {
         let day = Day::new(time.wYear.into(), time.wMonth.into(), time.wDay.into());
         Self { day, minute: u32::from(time.wHour) * 60 + u32::from(time.wMinute) }
     }
+
+    /// Counts the minutes from one day to the next.
+    pub fn number(self) -> i64 {
+        i64::from(self.day.0) * 24 * 60 + i64::from(self.minute)
+    }
 }
 
 impl Day {

@@ -59,6 +59,11 @@ pub struct Series {
     coarse: VecDeque<Bucket>,
     /// The newest samples once more, which clearing the history leaves alone.
     recent: VecDeque<f32>,
+    /// The highest of each minute of the last hour before the app started, newest first.
+    /// The samples there only have the averages.
+    peaks: Vec<f32>,
+    /// Samples since the start, or since the history was cleared.
+    since: u64,
     open_bucket: Accumulator,
     open_samples: u32,
     /// Samples and buckets ever received, including ones since dropped.
@@ -73,6 +78,7 @@ impl Series {
         }
         self.fine.push_back(value);
         self.fine_total += 1;
+        self.since += 1;
         if self.recent.len() == 2 * SETTLE_SAMPLES - 1 {
             self.recent.pop_front();
         }
@@ -96,8 +102,27 @@ impl Series {
         }
     }
 
+    /// The same with these minutes before its samples, of which there have been `samples`
+    /// in all: a series that came later has fewer.
+    fn look_back(&mut self, minutes: &[Minute], samples: usize) {
+        let mut whole = Self::default();
+        let hour = &minutes[minutes.len().saturating_sub(FINE_SAMPLES / COARSE_SECONDS as usize)..];
+        if minutes.iter().any(|[avg, _]| !avg.is_nan()) {
+            let count = |avg: f32| if avg.is_nan() { 0 } else { COARSE_SECONDS };
+            whole.coarse = minutes.iter().map(|&[avg, high]| Bucket { low: avg, high, avg, count: count(avg) }).collect();
+            whole.fine = seconds_of(hour);
+            whole.peaks = hour.iter().rev().map(|[_, high]| *high).collect();
+        }
+        (whole.fine_total, whole.coarse_total) = (hour.len() as u64 * u64::from(COARSE_SECONDS), minutes.len() as u64);
+        let own = self.since as usize;
+        (own..samples).for_each(|_| whole.push(f32::NAN));
+        self.fine.iter().skip(self.fine.len().saturating_sub(own)).for_each(|&value| whole.push(value));
+        *self = whole;
+    }
+
+    /// What came in now, and not before the app started.
     pub fn latest(&self) -> Option<f32> {
-        self.fine.back().copied().filter(|v| !v.is_nan())
+        self.fine.back().copied().filter(|v| !v.is_nan() && self.since > 0)
     }
 
     /// The highest that the average of ten samples came to over the last ten seconds.
@@ -108,9 +133,9 @@ impl Series {
         averages.filter(|average| !average.is_nan()).max_by(f32::total_cmp)
     }
 
-    /// Seconds spent at `value` or above in the last hour.
+    /// Seconds spent at `value` or above in the last hour, since the app started.
     pub fn seconds_from(&self, value: f32) -> usize {
-        self.fine.iter().filter(|sample| **sample >= value).count()
+        self.fine.iter().rev().take(self.since as usize).filter(|sample| **sample >= value).count()
     }
 
     /// True once the sensor has produced at least one real reading.
@@ -123,6 +148,10 @@ impl Series {
         if seconds as usize <= FINE_SAMPLES {
             for &v in self.fine.iter().rev().take(seconds as usize) {
                 total.add(v, v, v);
+            }
+            let before = u64::from(seconds).saturating_sub(self.since).div_ceil(COARSE_SECONDS.into());
+            for &peak in self.peaks.iter().take(before as usize) {
+                total.high = total.high.map(|high| high.max(peak));
             }
         } else {
             let buckets = (seconds / COARSE_SECONDS) as usize;
@@ -180,6 +209,19 @@ impl Series {
     }
 }
 
+/// Seconds that go from the average of one minute to that of the next in a straight line.
+fn seconds_of(minutes: &[Minute]) -> VecDeque<f32> {
+    let length = COARSE_SECONDS as usize;
+    let at = |second: usize| {
+        let (minute, past_middle) = (second / length, ((second % length) as f32 + 0.5) / length as f32 - 0.5);
+        let [avg, _] = minutes[minute];
+        let next = if past_middle < 0.0 { minute.checked_sub(1) } else { Some(minute + 1) };
+        let next = next.and_then(|next| minutes.get(next)).map_or(avg, |[next, _]| if next.is_nan() { avg } else { *next });
+        avg + (next - avg) * past_middle.abs()
+    };
+    (0..minutes.len() * length).map(at).collect()
+}
+
 /// Reduces a window of samples to at most `max_points`, grouping them when needed.
 ///
 /// `total` is how many samples the series has ever received. Groups are fixed runs
@@ -207,9 +249,16 @@ fn resample(samples: &[f32], total: u64, window: usize, max_points: usize, peak:
         .collect()
 }
 
+/// The average of a minute and its highest, `NaN` where nothing is known.
+pub type Minute = [f32; 2];
+
+pub const NOTHING: Minute = [f32::NAN; 2];
+
 #[derive(Default)]
 pub struct History {
     series: Vec<Series>,
+    /// Since the start.
+    samples: usize,
     pending: Vec<f32>,
     index: HashMap<String, SeriesId>,
 }
@@ -232,6 +281,11 @@ impl History {
         self.pending[id] = value;
     }
 
+    /// How many series there are.
+    pub fn count(&self) -> usize {
+        self.series.len()
+    }
+
     /// The value set for the sample being assembled.
     pub fn pending(&self, id: SeriesId) -> f32 {
         self.pending[id]
@@ -243,6 +297,19 @@ impl History {
             series.push(*value);
             *value = f32::NAN;
         }
+        self.samples += 1;
+    }
+
+    /// Puts minutes from before the start in front of what came in since: for each series
+    /// as many, at most a day. Can be done again, but not once an hour has gone by.
+    pub fn look_back(&mut self, minutes: &[Vec<Minute>]) {
+        for (series, minutes) in self.series.iter_mut().zip(minutes) {
+            series.look_back(minutes, self.samples);
+        }
+    }
+
+    pub fn can_look_back(&self) -> bool {
+        self.samples < FINE_SAMPLES
     }
 
     /// Records that nothing came in for this many samples.
@@ -252,6 +319,7 @@ impl History {
         for series in &mut self.series {
             (0..samples).for_each(|_| series.push(f32::NAN));
         }
+        self.samples += samples;
     }
 
     pub fn series(&self, id: SeriesId) -> &Series {
@@ -275,7 +343,7 @@ impl History {
     pub fn restore(&mut self, cleared: Vec<Series>) {
         for (series, old) in self.series.iter_mut().zip(cleared) {
             // The first sample is the one that stayed.
-            let stayed = usize::from(!old.fine.is_empty());
+            let stayed = usize::from(old.since > 0);
             let since = std::mem::replace(series, old);
             since.fine.into_iter().skip(stayed).for_each(|value| series.push(value));
         }

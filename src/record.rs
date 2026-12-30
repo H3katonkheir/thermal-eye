@@ -19,14 +19,13 @@ use crate::energy::Energy;
 use crate::history::{Accumulator, History, SeriesId};
 use crate::logfile;
 use crate::model::Monitor;
+use crate::past::{Past, file_name};
 
 /// How long the lines are kept. A day takes up about half a megabyte.
 pub const KEPT_DAYS: i32 = 90;
 /// Lines held on to while their file can't be written, as when a spreadsheet has it open.
 const WAITING: usize = 24 * 60;
 const ENERGY: &str = "energy.json";
-/// Its file is written whole and at once, which is more work for a drive than a line.
-const ENERGY_MINUTES: u32 = 5;
 
 /// A series in the record: its average over each minute, and its highest if that tells more.
 pub struct Column {
@@ -89,8 +88,6 @@ pub struct Recorder {
     header: String,
     columns: Vec<(Column, Accumulator)>,
     minute: Option<Moment>,
-    /// Minutes since the energy was last written.
-    unwritten: u32,
     due: Due,
 }
 
@@ -118,7 +115,6 @@ impl Default for Recorder {
             header: String::new(),
             columns: Vec::new(),
             minute: None,
-            unwritten: 0,
             due: Due::default(),
         }
     }
@@ -153,6 +149,11 @@ impl Recorder {
         self.columns = columns.into_iter().map(|column| (column, Accumulator::default())).collect();
     }
 
+    /// The series on record, by the heading of their average.
+    pub fn headings(&self) -> impl Iterator<Item = (String, SeriesId)> {
+        self.columns.iter().map(|(column, _)| (format!("{} {}", column.name, column.unit), column.series))
+    }
+
     /// Takes in the sample being assembled.
     pub fn take(&mut self, history: &History, now: Moment) {
         if self.minute != Some(now) {
@@ -174,8 +175,8 @@ impl Recorder {
     /// Ends the line here, even if its minute is not over.
     fn finish(&mut self) {
         let Some(Moment { day, minute }) = self.minute.take() else { return };
-        self.unwritten += 1;
-        self.due.energy |= self.unwritten >= ENERGY_MINUTES;
+        // As often as the lines, because Windows does not always leave time for `close`.
+        self.due.energy = true;
         let mut cells = vec![format!("{day} {:02}:{:02}", minute / 60, minute % 60)];
         let mut any = false;
         for (column, sums) in &mut self.columns {
@@ -195,9 +196,6 @@ impl Recorder {
     }
 
     pub fn take_due(&mut self) -> Due {
-        if self.due.energy {
-            self.unwritten = 0;
-        }
         std::mem::take(&mut self.due)
     }
 }
@@ -232,15 +230,25 @@ pub fn init() -> Energy {
     disk.earlier().unwrap_or_default()
 }
 
-/// Starts writing what the monitor has ready. On a thread of its own, because a busy drive
-/// takes its time, and the readings must not wait for it.
+/// Reads the last day back, then starts writing what the monitor has ready. On a thread of
+/// its own, because a busy drive takes its time, and the readings must not wait for it.
 pub fn start(monitor: Arc<Mutex<Monitor>>) {
     std::thread::spawn(move || {
+        look_back(&monitor);
         loop {
             std::thread::sleep(Duration::from_secs(1));
             store(&monitor);
         }
     });
+}
+
+fn look_back(monitor: &Mutex<Monitor>) {
+    let Some(folder) = DISK.lock().unwrap().folder.clone() else { return };
+    if !monitor.lock().unwrap().recorder.on {
+        return;
+    }
+    let past = Past::read(&folder, Moment::now().day);
+    monitor.lock().unwrap().remember(past, Moment::now());
 }
 
 /// Writes what the monitor has ready. Never call this while holding the monitor.
@@ -300,8 +308,7 @@ impl Disk {
 /// Adds a line to the file of its day that has the same columns, or starts one.
 fn append(folder: &Path, row: &Row) -> io::Result<()> {
     for number in 1.. {
-        let name = if number == 1 { format!("{}.csv", row.day) } else { format!("{} ({number}).csv", row.day) };
-        let path = folder.join(name);
+        let path = folder.join(file_name(row.day, number));
         let has = match fs::File::open(&path) {
             Ok(file) => {
                 let mut first = String::new();

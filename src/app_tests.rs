@@ -835,6 +835,17 @@ fn clearing_the_history_forgets_highs_until_undone() {
 }
 
 #[test]
+fn a_cleared_history_stays_away_after_a_restart_unless_undone() {
+    let mut widget = Harness::new(Config { cleared: Some(5), ..Config::default() });
+    let before = Moment::now().number();
+    widget.click_icon(icon::CLEAR);
+    assert!(widget.app.config.cleared.unwrap() >= before);
+    assert_eq!(widget.monitor.lock().unwrap().cleared, widget.app.config.cleared);
+    widget.click_text("Undo");
+    assert_eq!((widget.app.config.cleared, widget.monitor.lock().unwrap().cleared), (Some(5), Some(5)));
+}
+
+#[test]
 fn undo_is_only_offered_for_a_moment() {
     let mut widget = Harness::new(Config::default());
     widget.click_icon(icon::CLEAR);

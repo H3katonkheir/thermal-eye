@@ -828,3 +828,138 @@ fn a_minute_goes_on_record_as_one_line_with_every_part() {
     assert_eq!(cell("GPU W"), "", "a gap stays a gap");
     assert!(row.len() < 100 && !row.iter().any(|(name, _)| name.contains("Core 1")), "single cores would be too much");
 }
+
+/// Minutes of readings that go up and down, from this minute of the day on, and the file
+/// they end up in.
+fn recorded(first: u32, minutes: u32) -> (Monitor, String) {
+    let mut monitor = monitor();
+    monitor.recorder.on = true;
+    let start = Instant::now();
+    for second in 0..minutes * 60 {
+        let wave = (second % 97) as f32 / 4.0 + (second / 300) as f32;
+        let readings = [(TCTL, 50.0 + wave), (CCD1, 40.0 + wave), (NVME, 45.0), (CPU_POWER, 60.0 + wave), (GPU_POWER, 100.0)];
+        let moment = Moment { day: Day::new(2026, 12, 30), minute: first + second / 60 };
+        read_at(&mut monitor, start + Duration::from_secs(second.into()), moment, &readings);
+    }
+    monitor.recorder.close();
+    let file = crate::record::Row::file(&monitor.recorder.take_due().rows);
+    (monitor, file)
+}
+
+fn past(file: &str) -> Past {
+    let mut past = Past::default();
+    past.add(file);
+    past
+}
+
+fn minute(minute: u32) -> Moment {
+    Moment { day: Day::new(2026, 12, 30), minute }
+}
+
+#[test]
+fn the_history_goes_on_from_the_saved_readings() {
+    let (before, file) = recorded(600, 90);
+    let mut after = monitor();
+    after.remember(past(&file), minute(690));
+    let power = after.power.clone().unwrap();
+    let cpu = component(&after, "cpu");
+    let series = [cpu.high, cpu.avg, component(&after, "storage").high, power.total, cpu.power.unwrap()];
+    for seconds in [900, 3600, 6 * 3600] {
+        for id in series {
+            let [old, new] = [&before, &after].map(|monitor| monitor.stats(id, seconds));
+            assert!((old.avg.unwrap() - new.avg.unwrap()).abs() < 0.3, "{old:?} {new:?} in {seconds} s");
+            // The average has no highest on record.
+            let highest = if id == cpu.avg { new.high } else { old.high };
+            assert!((highest.unwrap() - new.high.unwrap()).abs() < 0.11, "{old:?} {new:?} in {seconds} s");
+            assert!(new.low >= old.low && new.low <= new.avg);
+        }
+        let [old, new] = [&before, &after].map(|monitor| monitor.used(power.energy, seconds));
+        assert!((old / new - 1.0).abs() < 0.01, "{old} and {new} Wh in {seconds} s");
+        let points = after.history.series(cpu.high).points(seconds, 100, true);
+        assert_eq!(points.iter().filter(|point| !point.is_nan()).count(), (points.len() * 90 * 60).div_ceil(seconds.max(5400) as usize));
+    }
+    assert_eq!(after.energy.on(Day::new(2026, 12, 30)), 0.0, "that is kept elsewhere");
+    assert_eq!((after.latest(cpu.high), after.stats(cpu.high, 300).now), (None, None), "nothing old shows as current");
+    assert!(!after.history.series(cpu.dies[0].cores[0].usage).has_data(), "single cores are not on record");
+}
+
+#[test]
+fn the_time_that_the_app_was_closed_stays_a_gap() {
+    let (_, file) = recorded(600, 30);
+    let mut after = monitor();
+    after.remember(past(&file), minute(640));
+    let total = after.power.as_ref().unwrap().total;
+    assert_eq!(after.stats(total, 600).avg, None);
+    assert!(after.stats(total, 900).avg.is_some());
+    let mut late = monitor();
+    late.remember(past(&file), Moment { day: Day::new(2026, 12, 31), minute: 640 });
+    assert!(!late.history.series(total).has_data(), "that is a day ago");
+    // The clock went back while it was closed.
+    late.remember(past(&file), minute(599));
+    assert!(!late.history.series(total).has_data());
+}
+
+#[test]
+fn saved_readings_can_come_after_the_first_and_with_other_parts() {
+    let (_, file) = recorded(600, 90);
+    let run = |remember_at: u32| {
+        let mut monitor = monitor();
+        let start = Instant::now();
+        for second in 0..200 {
+            if second == remember_at {
+                monitor.remember(past(&file), minute(690 + second / 60));
+            }
+            if second == 100 {
+                // The helper has another look.
+                monitor.ingest_at(SCHEMA, start, minute(690 + second / 60));
+            }
+            read_at(&mut monitor, start + Duration::from_secs(second.into()), minute(690 + second / 60), &[(TCTL, 90.0), (CPU_POWER, 10.0)]);
+        }
+        monitor
+    };
+    let [early, late] = [run(0), run(150)];
+    let (cpu, power) = (component(&early, "cpu"), early.power.as_ref().unwrap());
+    for id in [cpu.high, cpu.avg, power.total, power.energy] {
+        for seconds in [300, 3600, 6 * 3600] {
+            let [a, b] = [&early, &late].map(|monitor| monitor.history.series(id).points(seconds, 200, true));
+            assert!(a.iter().zip(&b).all(|(a, b)| a == b || a.is_nan() && b.is_nan()), "{seconds}");
+            assert_eq!(early.stats(id, seconds), late.stats(id, seconds));
+        }
+    }
+    assert_eq!(early.stats(cpu.high, 300).now, Some(90.0));
+    assert_eq!(early.stats(cpu.high, 200).low, Some(90.0), "only what came in since");
+    assert!(early.stats(cpu.high, 300).low < Some(80.0));
+    // A temperature from before the start is nothing to warn about.
+    assert_eq!(early.history.series(cpu.high).seconds_from(60.0), 200);
+}
+
+#[test]
+fn what_was_cleared_is_not_read_back() {
+    let (_, file) = recorded(600, 90);
+    let mut after = monitor();
+    after.cleared = Some(minute(679).number());
+    after.remember(past(&file), minute(690));
+    let total = after.power.as_ref().unwrap().total;
+    let used = after.used(after.power.as_ref().unwrap().energy, 6 * 3600);
+    let average = f64::from(after.stats(total, 3600).avg.unwrap());
+    assert!((used / average * 60.0 - 10.0).abs() < 0.1, "ten minutes, not {}", used / average * 60.0);
+    // In the same run, before the files were read.
+    let mut after = monitor();
+    read_at(&mut after, Instant::now(), minute(690), &[(CPU_POWER, 10.0)]);
+    after.cleared = Some(minute(691).number());
+    after.remember(past(&file), minute(691));
+    assert_eq!(after.stats(total, 6 * 3600).high, Some(10.0));
+}
+
+#[test]
+fn saved_power_of_graphics_inside_the_processor_counts_only_without_the_processor() {
+    let graphics: &[_] = &[("/gpu-amd/0", "AMD Radeon 780M Graphics", "GpuAmd", &["GPU Core"][..])];
+    let mut monitor = with_power("Some CPU", graphics);
+    let heading = |column: &str| monitor.recorder.headings().map(|(name, _)| name).find(|name| name.starts_with(column) && name.ends_with(" W")).unwrap();
+    let (cpu, gpu) = (heading("CPU"), heading("GPU"));
+    let file = format!("Time,{cpu},{cpu} max,{gpu},{gpu} max\r\n2026-12-30 00:01,60,90,15,20\r\n2026-12-30 00:02,,,15,20\r\n");
+    monitor.remember(past(&file), minute(3));
+    let total = monitor.power.as_ref().unwrap().total;
+    assert_eq!(monitor.history.series(total).points(7200, 120, false)[118..], [60.0, 15.0]);
+    assert_eq!(monitor.history.series(total).points(7200, 120, true)[118..], [90.0, 20.0]);
+}

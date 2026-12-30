@@ -595,6 +595,7 @@ impl ThermalEye {
                 "Turn on Avg, Hot, Usage or Power to see their lines."
             },
             thresholds: self.graph_thresholds(monitor, seconds),
+            labels: self.config.graph_labels,
             fahrenheit: self.config.fahrenheit,
             seconds,
             pointed: self.pointed.as_deref().filter(|key| self.is_graphed(key)),

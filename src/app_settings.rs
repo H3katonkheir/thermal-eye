@@ -145,7 +145,7 @@ impl ThermalEye {
             self.settings_open = false;
         }
         // The notice about it has the same button, until it is closed.
-        let closed = sensor_notice(monitor, false).filter(|notice| notice.is_among(&self.config.dismissed));
+        let closed = sensor_notice(monitor).filter(|notice| notice.is_among(&self.config.dismissed));
         let action = closed.and_then(|notice| notice.action);
         let texts: Vec<_> = action.iter().map(|(text, _)| *text).collect();
         if form.buttons("Sensor access", sensor_access(monitor), &texts).is_some()

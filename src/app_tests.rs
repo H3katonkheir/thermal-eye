@@ -243,8 +243,8 @@ impl Harness {
 
     /// The middle of the temperature strip of the row with this name.
     fn strip(&self, name: &str) -> Pos2 {
-        let title = self.find(name).center().y;
-        pos2(Grid::new(&self.app.config).strip.center(), title + FULL.strips_y - FULL.baseline + 5.0)
+        let (title, grid) = (self.find(name).center().y, Grid::new(&self.app.config));
+        pos2(grid.strip.center(), title + grid.size.strips_y - grid.size.baseline + 5.0)
     }
 
     /// The middle of the graph's plot, above the tip if that shows.
@@ -637,6 +637,16 @@ fn the_limits_only_appear_over_the_strip_and_beside_it() {
     widget.hover(strip);
     let tooltip = widget.drawn.iter().find(|(text, _)| text.contains("Warning from")).expect("no tooltip").1;
     assert!(tooltip.top() > strip.y && tooltip.top() - strip.y < 40.0, "the tooltip is at {tooltip:?}, the strip at {strip:?}");
+}
+
+#[test]
+fn the_limits_fit_the_narrowest_window() {
+    let columns = shown(false, false, false, false);
+    let mut widget = Harness::new(Config { compact: true, columns, ..Config::default() });
+    // A typical limit takes the most words.
+    widget.hover(widget.strip("Storage"));
+    let help = widget.drawn.iter().find(|(text, _)| text.contains("as is usual for")).expect("no tooltip").1;
+    assert!(help.right() < widget.width(), "cut off at {help:?}");
 }
 
 #[test]
@@ -1417,39 +1427,81 @@ fn a_ready_update_is_offered_and_installs_on_click() {
 }
 
 #[test]
-fn notices_use_the_short_wording_in_the_compact_view() {
-    let mut monitor = bare_monitor(Link::Connected { elevated: false });
-    let text = |monitor: &Monitor, compact| sensor_notice(monitor, compact).unwrap().text;
-    assert_eq!(text(&monitor, true), "Needs admin access");
-    assert_eq!(text(&monitor, false), "CPU, RAM and board temperatures need admin access");
+fn every_message_is_said_in_words_that_fit() {
+    let messages: [Situation; 9] = [
+        ("starting", |m| m.link = Link::Starting),
+        ("asking", |m| m.link = Link::AwaitingConsent),
+        ("stuck", |m| m.link = Link::Lost("The sensor helper stopped responding".into())),
+        ("no admin", |m| m.link = Link::Connected { elevated: false }),
+        ("no driver", |m| m.pawnio = PawnIo::Missing),
+        ("old driver", |m| m.pawnio = PawnIo::Outdated),
+        ("no CPU temperature", |m| (0..30).for_each(|_| m.ingest(&sample_with(45.0, &NO_CPU)))),
+        ("update", |m| m.update = UpdateState::Ready("10.10.10".into())),
+        ("installing", |m| m.update = UpdateState::Installing("10.10.10".into())),
+    ];
+    for (hot, max, cool, min) in COLUMN_SETS {
+        for compact in [false, true] {
+            for (message, set_up) in messages {
+                let columns = shown(hot, max, cool, min);
+                let mut widget =
+                    Harness::new(Config { compact, columns, seen_version: Some("0.0.1".into()), ..Config::default() });
+                widget.after(set_up);
+                let monitor = widget.monitor.lock().unwrap();
+                for notice in [sensor_notice(&monitor), update_notice(&monitor, true)].into_iter().flatten() {
+                    let whole = notice.wordings.iter().any(|wording| widget.shows(wording));
+                    assert!(whole, "{message}, compact {compact}, columns {hot} {max} {cool} {min}: {:?}", notice.wordings);
+                }
+            }
+        }
+    }
+}
 
-    monitor.update = UpdateState::Ready("9.9.9".into());
-    let text = |monitor: &Monitor, compact| update_notice(monitor, compact, false).unwrap().text;
-    assert_eq!(text(&monitor, true), "Update 9.9.9 ready");
-    assert_eq!(text(&monitor, false), "Version 9.9.9 is ready to install");
+#[test]
+fn a_message_in_short_is_said_in_full_when_pointed_at() {
+    let mut widget = Harness::new(Config { compact: true, ..Config::default() });
+    widget.after(|monitor| monitor.link = Link::Connected { elevated: false });
+    let full = "CPU, RAM and board temperatures need admin access";
+    assert!(!widget.shows(full));
+    widget.hover(widget.find("Needs admin access").center());
+    assert!(widget.find(full).right() < widget.width(), "cut off at {:?}", widget.find(full));
+}
+
+#[test]
+fn the_button_that_closes_a_message_says_for_how_long() {
+    let messages: [Situation; 3] = [
+        ("Don't ask again", |m| m.link = Link::Connected { elevated: false }),
+        ("Don't show again", |m| m.pawnio = PawnIo::Missing),
+        ("Dismiss", |_| {}),
+    ];
+    for (words, set_up) in messages {
+        let mut widget = Harness::new(Config { seen_version: Some("0.0.1".into()), ..Config::default() });
+        widget.ctx.enable_accesskit();
+        widget.after(set_up);
+        assert!(widget.spoken.iter().any(|(_, role, spoken)| *role == Role::Button && spoken == words), "{words}");
+    }
 }
 
 #[test]
 fn a_healthy_link_says_it_is_reading_until_sensors_arrive() {
     let mut monitor = bare_monitor(Link::Connected { elevated: true });
-    let notice = sensor_notice(&monitor, false).unwrap();
-    assert!(notice.text == "Reading sensors…" && notice.action.is_none());
+    let notice = sensor_notice(&monitor).unwrap();
+    assert!(notice.wordings == ["Reading sensors…"] && notice.action.is_none());
 
     monitor.ingest(SCHEMA);
     monitor.link = Link::Connected { elevated: true };
-    assert!(sensor_notice(&monitor, false).is_none());
+    assert!(sensor_notice(&monitor).is_none());
 }
 
 #[test]
 fn a_lost_helper_shows_its_reason_and_offers_to_reconnect() {
-    let notice = sensor_notice(&bare_monitor(Link::Lost("The helper stopped".into())), true).unwrap();
-    assert_eq!(notice.text, "The helper stopped");
+    let notice = sensor_notice(&bare_monitor(Link::Lost("The helper stopped".into()))).unwrap();
+    assert_eq!(notice.wordings[0], "The helper stopped");
     assert!(matches!(notice.action, Some(("Reconnect", Command::Connect))));
 }
 
 #[test]
 fn only_what_is_wrong_looks_like_a_problem() {
-    let problem = |link: Link| sensor_notice(&bare_monitor(link), false).unwrap().problem;
+    let problem = |link: Link| sensor_notice(&bare_monitor(link)).unwrap().problem;
     assert!(problem(Link::Lost("The helper stopped".into())) && problem(Link::Connected { elevated: false }));
     assert!(!problem(Link::Starting) && !problem(Link::AwaitingConsent) && !problem(Link::Connected { elevated: true }));
 }

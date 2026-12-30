@@ -399,7 +399,8 @@ impl ThermalEye {
         painter.rect_filled(bar, 6.0, HOVER);
         let (glyph_icon, color) = if notice.problem { (icon::WARNING, AMBER) } else { (icon::INFO, SOFT) };
         glyph(painter, pos2(bar.left() + 16.0, y), glyph_icon, 13.0, color);
-        read_out(ui, bar, "notice", &notice.text);
+        let full = &notice.wordings[0];
+        read_out(ui, bar, "notice", full);
 
         let close = Rect::from_center_size(pos2(bar.right() - 16.0, y), Vec2::splat(24.0));
         let mut right = if notice.closes == Closes::Never { bar.right() } else { close.left() } - 4.0;
@@ -414,14 +415,21 @@ impl ThermalEye {
             }
             right = place.left() - 8.0;
         }
-        if notice.closes != Closes::Never && icon_button(ui, close, icon::CLOSE, 9.0, None, "Dismiss") {
+        if notice.closes != Closes::Never && icon_button(ui, close, icon::CLOSE, 9.0, None, notice.closes.label()) {
             match notice.closes {
                 Closes::ForGood(key) => self.config.dismissed.push(key.to_owned()),
                 _ => self.saw_update(),
             }
         }
         let left = bar.left() + 30.0;
-        fitted(ui, pos2(left, baseline(y, MEDIUM)), &notice.text, body(MEDIUM), TEXT, right - left);
+        let (font, room) = (body(MEDIUM), right - left);
+        let fits = |wording: &&String| text_width(ui, wording, &font) <= room;
+        let wording = notice.wordings.iter().find(fits).or(notice.wordings.last()).unwrap();
+        let shown = fit_text(ui, wording, &font, room);
+        let place = write(ui.painter(), pos2(left, baseline(y, MEDIUM)), Align::Min, &shown, font, TEXT);
+        if shown != *full {
+            explain(ui, place, "notice", full);
+        }
     }
 
     fn saw_update(&mut self) {
@@ -602,13 +610,15 @@ impl ThermalEye {
         let graph = self.config.graph_open && !compact && !settings;
         let tip = graph && !self.config.graph_tip_dismissed;
         let grid = Grid::new(&self.config);
+        // The window cuts off what reaches past it, so help wraps to stay inside.
+        ctx.global_style_mut(|style| style.spacing.tooltip_width = grid.width - 28.0);
         self.pointed = None;
 
         let mut history_pressed = false;
 
         // One about the sensors and one about updates at most, so that neither hides the other.
-        let sensors = sensor_notice(&monitor, compact).filter(|notice| !notice.is_among(&self.config.dismissed));
-        let notices = [sensors, update_notice(&monitor, compact, self.just_updated)];
+        let sensors = sensor_notice(&monitor).filter(|notice| !notice.is_among(&self.config.dismissed));
+        let notices = [sensors, update_notice(&monitor, self.just_updated)];
         let items = if settings { Vec::new() } else { self.items(&monitor) };
         let table_h: f32 = items.iter().map(|item| item.height(&grid)).sum();
         let mut fixed: f32 = [
@@ -696,7 +706,8 @@ impl eframe::App for ThermalEye {
 
 /// A message across the top of the window, and the button that deals with it.
 struct Notice {
-    text: String,
+    /// The same thing in fewer and fewer words. The first that fits is shown.
+    wordings: Vec<String>,
     action: Option<(&'static str, Command)>,
     /// Something is wrong, rather than under way or on offer.
     problem: bool,
@@ -715,9 +726,21 @@ enum Closes {
     ForGood(&'static str),
 }
 
+impl Closes {
+    fn label(self) -> &'static str {
+        match self {
+            // That goes for the prompt at every start as well.
+            Closes::ForGood(config::NO_ACCESS) => "Don't ask again",
+            Closes::ForGood(_) => "Don't show again",
+            _ => "Dismiss",
+        }
+    }
+}
+
 impl Notice {
-    fn new(problem: bool, text: impl Into<String>, action: Option<(&'static str, Command)>) -> Self {
-        Self { text: text.into(), action, problem, closes: Closes::Never }
+    fn new(problem: bool, wordings: &[&str], action: Option<(&'static str, Command)>) -> Self {
+        let wordings = wordings.iter().map(|&wording| wording.to_owned()).collect();
+        Self { wordings, action, problem, closes: Closes::Never }
     }
 
     fn is_among(&self, dismissed: &[String]) -> bool {
@@ -726,33 +749,50 @@ impl Notice {
 }
 
 /// What stands between the user and their readings, and what to do about it.
-/// The compact view is narrower, so it gets the short wording.
-fn sensor_notice(monitor: &Monitor, compact: bool) -> Option<Notice> {
-    let lacks = |key, short: &str, long: &str, action| {
-        let text = if compact { short } else { long };
-        Some(Notice { closes: Closes::ForGood(key), ..Notice::new(true, text, Some(action)) })
+fn sensor_notice(monitor: &Monitor) -> Option<Notice> {
+    let lacks = |key, wordings: &[&str], action| {
+        Some(Notice { closes: Closes::ForGood(key), ..Notice::new(true, wordings, Some(action)) })
     };
     match &monitor.link {
-        Link::Starting => Some(Notice::new(false, "Starting sensors…", None)),
-        Link::AwaitingConsent => Some(Notice::new(false, "Waiting for the Windows permission prompt…", None)),
-        Link::Lost(reason) => Some(Notice::new(true, reason.clone(), Some(("Reconnect", Command::Connect)))),
+        Link::Starting => Some(Notice::new(false, &["Starting sensors…"], None)),
+        Link::AwaitingConsent => {
+            Some(Notice::new(false, &["Waiting for the Windows permission prompt…", "Waiting for permission…"], None))
+        }
+        Link::Lost(reason) => Some(Notice::new(true, &[reason, "No readings"], Some(("Reconnect", Command::Connect)))),
         Link::Connected { elevated: false } => {
-            let action = ("Grant access", Command::Connect);
-            lacks(config::NO_ACCESS, "Needs admin access", "CPU, RAM and board temperatures need admin access", action)
+            let wordings = [
+                "CPU, RAM and board temperatures need admin access",
+                "Some temperatures need admin access",
+                "Needs admin access",
+                "Needs admin",
+            ];
+            lacks(config::NO_ACCESS, &wordings, ("Grant access", Command::Connect))
         }
         Link::Connected { elevated: true } => {
             let get = ("Get PawnIO", Command::OpenDriverPage);
             match monitor.pawnio {
                 PawnIo::Missing => {
-                    lacks(config::NO_DRIVER, "Needs PawnIO", "CPU, RAM and board temperatures need the PawnIO driver", get)
+                    let wordings = [
+                        "CPU, RAM and board temperatures need the PawnIO driver",
+                        "Some temperatures need the PawnIO driver",
+                        "Needs PawnIO",
+                        "No PawnIO",
+                    ];
+                    lacks(config::NO_DRIVER, &wordings, get)
                 }
                 PawnIo::Outdated => {
-                    lacks(config::NO_DRIVER, "PawnIO is too old", "CPU, RAM and board temperatures need a newer PawnIO", get)
+                    let wordings = [
+                        "CPU, RAM and board temperatures need a newer PawnIO",
+                        "Some temperatures need a newer PawnIO",
+                        "PawnIO is too old",
+                        "Old PawnIO",
+                    ];
+                    lacks(config::NO_DRIVER, &wordings, get)
                 }
-                PawnIo::Installed if monitor.components.is_empty() => Some(Notice::new(false, "Reading sensors…", None)),
+                PawnIo::Installed if monitor.components.is_empty() => Some(Notice::new(false, &["Reading sensors…"], None)),
                 PawnIo::Installed if monitor.cpu_stays_blank() => {
-                    let action = ("What helps", Command::OpenHelp);
-                    lacks(config::NO_CPU_TEMPERATURE, "No CPU temperature", "No CPU temperature is coming in", action)
+                    let wordings = ["No CPU temperature is coming in", "No CPU temperature", "No CPU temp"];
+                    lacks(config::NO_CPU_TEMPERATURE, &wordings, ("What helps", Command::OpenHelp))
                 }
                 PawnIo::Installed => None,
             }
@@ -761,16 +801,18 @@ fn sensor_notice(monitor: &Monitor, compact: bool) -> Option<Notice> {
 }
 
 /// An update to install, or else the one that was, until its news is opened or closed.
-fn update_notice(monitor: &Monitor, compact: bool, just_updated: bool) -> Option<Notice> {
+fn update_notice(monitor: &Monitor, just_updated: bool) -> Option<Notice> {
     match &monitor.update {
-        UpdateState::Ready(version) => {
-            let text = if compact { format!("Update {version} ready") } else { format!("Version {version} is ready to install") };
-            Some(Notice::new(false, text, Some(("Install", Command::InstallUpdate))))
+        UpdateState::Ready(new) => {
+            let wordings = [&format!("Version {new} is ready to install"), &format!("Update {new} ready"), "Update ready"];
+            Some(Notice::new(false, &wordings, Some(("Install", Command::InstallUpdate))))
         }
-        UpdateState::Installing(version) => Some(Notice::new(false, format!("Installing {version}…"), None)),
+        UpdateState::Installing(new) => Some(Notice::new(false, &[&format!("Installing {new}…")], None)),
         _ if just_updated => {
-            let text = format!("Updated to version {}", update::CURRENT_VERSION);
-            Some(Notice { closes: Closes::WhenSeen, ..Notice::new(false, text, Some(("What's new", Command::OpenReleaseNotes))) })
+            let new = update::CURRENT_VERSION;
+            let wordings = [&format!("Updated to version {new}"), &format!("Updated to {new}"), "Updated"];
+            let news = Some(("What's new", Command::OpenReleaseNotes));
+            Some(Notice { closes: Closes::WhenSeen, ..Notice::new(false, &wordings, news) })
         }
         _ => None,
     }

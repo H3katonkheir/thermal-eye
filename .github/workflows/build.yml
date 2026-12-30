@@ -21,6 +21,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Test the sensor helper
+        run: dotnet run --project tests/sensors
+
       - name: Build app and installer
         run: .\build.ps1
 

@@ -7,6 +7,7 @@ You need Rust, the .NET 10 SDK and
 
 ```powershell
 cargo test
+dotnet run --project tests/sensors
 .\build.ps1
 ```
 
@@ -50,6 +51,7 @@ crashes and hangs the helper to see it replaced, and uninstalls to see that noth
 | `installer/` | Inno Setup script |
 | `examples/release_signing.rs` | Creates the signing key and signs releases |
 | `tests/reports/` | What **Copy details** says on other PCs, used by the tests |
+| `tests/sensors/` | Tests of how the helper reads devices, with made-up ones |
 | `tools/make_icons.py` | Generates the icons from `assets/logo-source.webp` |
 
 Why a C# helper in a Rust app: reading these sensors means knowing the register layouts

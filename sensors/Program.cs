@@ -17,13 +17,6 @@ return Helper.Run(args);
 
 static class Helper
 {
-    // The UI has no use for the rest (timings, SMART counters, voltages, ...).
-    static readonly HashSet<SensorType> Wanted =
-    [
-        SensorType.Temperature, SensorType.Load, SensorType.Clock, SensorType.Power,
-        SensorType.Fan, SensorType.Data, SensorType.SmallData,
-    ];
-
     public static int Run(string[] args)
     {
         string? Arg(string name)
@@ -47,8 +40,9 @@ static class Helper
         catch (Exception e) when (e is TimeoutException or IOException) { return 3; }
         try
         {
-            var computer = Open();
-            try { Stream(pipe, computer, interval); }
+            var reader = new Reader();
+            var computer = Open(reader);
+            try { Stream(pipe, computer, reader, interval); }
             finally { computer.Close(); }
         }
         catch (Exception e) when (pipe.IsConnected)
@@ -77,76 +71,50 @@ static class Helper
         catch (IOException) { }
     }
 
-    static Computer Open()
+    static Computer Open(Reader reader)
     {
-        var computer = new Computer();
-        computer.Open();
         // One kind at a time, so that hardware the library trips over costs only its own
         // kind. This is the library's own order: Intel graphics are found through the CPU.
+        void Enable(string kind, Action enable)
+        {
+            var search = Task.Run(() =>
+            {
+                try { enable(); }
+                catch (Exception e)
+                {
+                    reader.AddProblem(kind, $"No {kind} sensors, looking for them failed: {e.GetType().Name}: {e.Message}");
+                }
+            });
+            // Hard disks may have to spin up for this. The rest goes on without what takes
+            // even longer, and its readings come in once it is found.
+            if (!search.Wait(30_000)) reader.AddProblem($"{kind} slow", $"Looking for {kind} sensors takes more than 30 seconds");
+        }
+
+        var computer = new Computer();
+        computer.Open();
         Enable("motherboard", () => computer.IsMotherboardEnabled = true);
         Enable("CPU", () => computer.IsCpuEnabled = true);
         Enable("memory", () => computer.IsMemoryEnabled = true);
         Enable("graphics", () => computer.IsGpuEnabled = true);
         Enable("drive", () => computer.IsStorageEnabled = true);
-        // Drive activity is a delta from the previous read; the first read compares
-        // against zero and reports every drive 100% busy, so take it and throw it away.
-        foreach (var h in computer.Hardware) Update(h);
         return computer;
     }
 
-    static readonly HashSet<string> Reported = [];
-    static readonly Queue<string> Problems = new();
-
-    // Once for each device or kind: one that fails on and off would fill the log.
-    static void AddProblem(string subject, string what, Exception e)
-    {
-        if (Reported.Add(subject)) Problems.Enqueue($"{what}: {e.GetType().Name}: {e.Message}");
-    }
-
-    static void Enable(string kind, Action enable)
-    {
-        try { enable(); }
-        catch (Exception e) { AddProblem(kind, $"No {kind} sensors, looking for them failed", e); }
-    }
-
-    // A device that cannot be read loses only its own readings, not the whole stream.
-    static readonly HashSet<IHardware> Failed = [];
-
-    static void Update(IHardware hardware)
-    {
-        try
-        {
-            hardware.Update();
-            Failed.Remove(hardware);
-        }
-        catch (Exception e)
-        {
-            Failed.Add(hardware);
-            AddProblem(hardware.Identifier.ToString(), $"{hardware.Name} could not be read", e);
-        }
-        foreach (var sub in hardware.SubHardware) Update(sub);
-    }
-
-    static IEnumerable<IHardware> Flatten(IEnumerable<IHardware> list) =>
-        list.SelectMany(h => new[] { h }.Concat(Flatten(h.SubHardware)));
-
-    static void Stream(Stream pipe, Computer computer, int interval, int maxFrames = int.MaxValue)
+    static void Stream(Stream pipe, Computer computer, Reader reader, int interval, int maxFrames = int.MaxValue)
     {
         bool admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
         var buffer = new MemoryStream(32 * 1024);
         string? signature = null;
-        List<ISensor> sensors = [];
+
         var clock = System.Diagnostics.Stopwatch.StartNew();
         long next = 0;
-
         for (int frame = 0; frame < maxFrames; frame++)
         {
-            foreach (var h in computer.Hardware) Update(h);
-            while (Problems.TryDequeue(out var problem)) Report(pipe, problem);
+            // The first answers take a little longer.
+            var readings = reader.Read(computer.Hardware, patience: frame == 0 ? 2 : 0.2);
+            while (reader.Problems.TryDequeue(out var problem)) Report(pipe, problem);
 
-            var hardware = Flatten(computer.Hardware).ToList();
-            var current = hardware.SelectMany(h => h.Sensors).Where(s => Wanted.Contains(s.SensorType)).ToList();
-            var currentSignature = string.Join('|', current.Select(s => s.Identifier.ToString()));
+            var currentSignature = string.Join('|', readings.SelectMany(r => r.Sensors).Select(s => s.Identifier));
 
             buffer.SetLength(0);
             using (var json = new Utf8JsonWriter(buffer))
@@ -154,15 +122,12 @@ static class Helper
                 if (currentSignature != signature)
                 {
                     signature = currentSignature;
-                    sensors = current;
-                    // The library keeps a day of values for graphs of its own, some 80 MB.
-                    foreach (var s in hardware.SelectMany(h => h.Sensors)) s.ValuesTimeWindow = TimeSpan.Zero;
-                    WriteSchema(json, admin, hardware, sensors);
+                    WriteSchema(json, admin, readings);
                     json.Flush();
                     buffer.WriteByte((byte)'\n');
                     json.Reset();
                 }
-                WriteValues(json, sensors);
+                WriteValues(json, readings);
             }
             buffer.WriteByte((byte)'\n');
             pipe.Write(buffer.GetBuffer(), 0, (int)buffer.Length);
@@ -175,13 +140,13 @@ static class Helper
         }
     }
 
-    static void WriteSchema(Utf8JsonWriter json, bool admin, List<IHardware> hardware, List<ISensor> sensors)
+    static void WriteSchema(Utf8JsonWriter json, bool admin, List<Reading> readings)
     {
         json.WriteStartObject();
         json.WriteString("t", "schema");
         json.WriteBoolean("admin", admin);
         json.WriteStartArray("hardware");
-        foreach (var h in hardware)
+        foreach (var h in readings.Select(r => r.Device))
         {
             json.WriteStartObject();
             json.WriteString("id", h.Identifier.ToString());
@@ -191,7 +156,7 @@ static class Helper
         }
         json.WriteEndArray();
         json.WriteStartArray("sensors");
-        foreach (var s in sensors)
+        foreach (var s in readings.SelectMany(r => r.Sensors))
         {
             json.WriteStartObject();
             json.WriteString("id", s.Identifier.ToString());
@@ -204,14 +169,14 @@ static class Helper
         json.WriteEndObject();
     }
 
-    static void WriteValues(Utf8JsonWriter json, List<ISensor> sensors)
+    static void WriteValues(Utf8JsonWriter json, List<Reading> readings)
     {
         json.WriteStartObject();
         json.WriteString("t", "values");
         json.WriteStartArray("v");
-        foreach (var s in sensors)
+        foreach (var value in readings.SelectMany(r => r.Values))
         {
-            if (!Failed.Contains(s.Hardware) && s.Value is float v && float.IsFinite(v)) json.WriteNumberValue(MathF.Round(v, 2));
+            if (value is float v && float.IsFinite(v)) json.WriteNumberValue(MathF.Round(v, 2));
             else json.WriteNullValue();
         }
         json.WriteEndArray();
@@ -222,8 +187,9 @@ static class Helper
     static int Record(string path, int seconds)
     {
         using var file = File.Create(path);
-        var computer = Open();
-        try { Stream(file, computer, 1000, seconds); }
+        var reader = new Reader();
+        var computer = Open(reader);
+        try { Stream(file, computer, reader, 1000, seconds); }
         finally { computer.Close(); }
         return 0;
     }
@@ -232,17 +198,19 @@ static class Helper
     static int Dump(string path)
     {
         using var w = new StreamWriter(path, false, new UTF8Encoding(false));
-        var computer = Open();
-        foreach (var h in computer.Hardware) Update(h);
+        var reader = new Reader();
+        var computer = Open(reader);
+        var hardware = Reader.Flatten(computer.Hardware).ToList();
+        foreach (var h in hardware) reader.Update(h);
         Thread.Sleep(1500);
-        foreach (var h in computer.Hardware) Update(h);
-        foreach (var h in Flatten(computer.Hardware))
+        foreach (var h in hardware) reader.Update(h);
+        foreach (var h in hardware)
         {
             w.WriteLine($"[{h.HardwareType}] {h.Name} id={h.Identifier}");
             foreach (var s in h.Sensors)
                 w.WriteLine($"  {s.SensorType,-12} {s.Name,-36} {s.Value?.ToString("0.##") ?? "null"}  id={s.Identifier}");
         }
-        foreach (var problem in Problems) w.WriteLine(problem);
+        foreach (var problem in reader.Problems) w.WriteLine(problem);
         computer.Close();
         return 0;
     }

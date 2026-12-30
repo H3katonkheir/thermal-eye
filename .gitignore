@@ -2,4 +2,6 @@
 /dist
 sensors/bin
 sensors/obj
+tests/sensors/bin
+tests/sensors/obj
 /graphify-out

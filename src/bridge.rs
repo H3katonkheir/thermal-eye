@@ -46,7 +46,7 @@ const DRIVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Readings older than this no longer count as current. The helper sends some every second.
 const STALE: Duration = Duration::from_secs(15);
 /// A helper this quiet is stuck. It has to be this long because the helper looks for the
-/// hardware before its first line, and waits for each hard disk to spin up after sleep.
+/// hardware before its first line, and hard disks may have to spin up for that.
 const STUCK_MS: u32 = 120_000;
 /// After a failure, a fresh helper starts by itself a few times, so that a crash does
 /// not leave the widget dark until someone clicks Reconnect.
@@ -176,6 +176,7 @@ impl Shared {
 pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevation: Elevation, check_updates: bool) -> Sender<Command> {
     let (commands, inbox) = channel();
     let updates = update::start(monitor.clone(), ctx.clone(), check_updates);
+    record::start(monitor.clone());
     let shared = Shared { monitor, ctx, updates };
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
@@ -538,7 +539,6 @@ fn read_stream(
         for &byte in &chunk[..received as usize] {
             if byte == b'\n' {
                 shared.update(|monitor| monitor.ingest(&line));
-                record::store(&shared.monitor);
                 line.clear();
             } else {
                 line.push(byte);

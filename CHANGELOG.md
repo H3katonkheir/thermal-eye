@@ -80,11 +80,11 @@
   longer dashed. Temperatures run from 20° to 100°, or further when they have to,
   lines are named where they end, and a part's limit appears once the part comes
   near it.
-- With nothing selected for the graph, its area shrinks to the buttons and a line on how
-  to bring it back.
 - Graph colours stay apart for colour-blind eyes, and taking a row off the graph
   no longer changes the colours of the others. **Hot** and **Avg** now apply to
   single sensors too.
+- With nothing selected for the graph, its area shrinks to the buttons and a line on how
+  to bring it back.
 - Cores show side by side under their die, filling up with their usage. With the
   graph open, click one to graph it. Intel's show their temperature there too,
   in place of a row each.

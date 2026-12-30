@@ -8,6 +8,7 @@ mod diagnostics;
 mod driver;
 mod graph;
 mod history;
+mod launcher;
 mod logfile;
 mod logo;
 mod manifest;
@@ -30,6 +31,9 @@ use topology::Topology;
 use tray::Tray;
 
 fn main() -> eframe::Result {
+    if let Some(code) = launcher::run() {
+        std::process::exit(code);
+    }
     if let Some(enable) = autostart_request() {
         std::process::exit(if autostart::set(enable) { 0 } else { 1 });
     }

@@ -154,3 +154,132 @@ fn history_survives_the_sensor_list_being_announced_again() {
     assert_eq!(monitor.stats(high, 60).high, Some(60.0));
     assert_eq!(monitor.stats(high, 60).avg, Some(50.0));
 }
+
+// ---- Other people's hardware: regression tests from the 0.3.4 readiness audit ----
+
+/// Builds a monitor for one hardware item from `(name, kind, value)` sensors, using
+/// the same schema-then-values stream the helper would send.
+fn one_pc(kind: &str, id: &str, name: &str, topology: Topology, sensors: &[(String, String, f32)]) -> Monitor {
+    let defs: Vec<_> = sensors
+        .iter()
+        .enumerate()
+        .map(|(i, (n, k, _))| serde_json::json!({ "id": format!("{id}/{i}"), "hw": id, "name": n, "kind": k }))
+        .collect();
+    let schema = serde_json::json!({
+        "t": "schema",
+        "admin": true,
+        "hardware": [{ "id": id, "name": name, "type": kind }],
+        "sensors": defs,
+    });
+    let values: Vec<_> = sensors.iter().map(|(_, _, v)| *v).collect();
+    let mut monitor = Monitor::new(topology);
+    monitor.ingest(schema.to_string().as_bytes());
+    monitor.ingest(serde_json::json!({ "t": "values", "v": values }).to_string().as_bytes());
+    monitor
+}
+
+/// An Intel sensor list in LibreHardwareMonitor's names: `p` two-thread P-cores and
+/// `e` single-thread E-cores, with every core and the package reading `temp`. Each
+/// core also reports its margin below TjMax, which the library files as a temperature.
+fn intel(p: usize, e: usize, temp: f32, p_load: f32, e_load: f32) -> Monitor {
+    let core_name = |i: usize| -> String {
+        if e == 0 {
+            format!("CPU Core #{}", i + 1)
+        } else if i < p {
+            format!("P-Core #{}", i + 1)
+        } else {
+            format!("E-Core #{}", i + 1 - p)
+        }
+    };
+    let mut s: Vec<(String, String, f32)> = Vec::new();
+    for i in 0..p + e {
+        if i < p {
+            for t in 1..=2 {
+                s.push((format!("CPU Core #{} Thread #{t}", i + 1), "Load".into(), p_load));
+            }
+        } else {
+            s.push((format!("CPU Core #{}", i + 1), "Load".into(), e_load));
+        }
+    }
+    s.push(("CPU Total".into(), "Load".into(), 5.0));
+    s.push(("Core Max".into(), "Temperature".into(), temp));
+    s.push(("Core Average".into(), "Temperature".into(), temp));
+    for i in 0..p + e {
+        s.push((core_name(i), "Temperature".into(), temp));
+    }
+    s.push(("CPU Package".into(), "Temperature".into(), temp));
+    for i in 0..p + e {
+        s.push((format!("{} Distance to TjMax", core_name(i)), "Temperature".into(), 100.0 - temp));
+    }
+    s.push(("Bus Speed".into(), "Clock".into(), 100.0));
+    for i in 0..p + e {
+        s.push((core_name(i), "Clock".into(), 1000.0 + i as f32));
+    }
+    s.push(("CPU Package".into(), "Power".into(), 65.0));
+
+    let mut next = 0;
+    let cores: Vec<Vec<usize>> = (0..p + e)
+        .map(|i| {
+            let threads = if i < p { 2 } else { 1 };
+            let v = (next..next + threads).collect();
+            next += threads;
+            v
+        })
+        .collect();
+    let topology = Topology { cores, l3: vec![L3Domain { processors: (0..next).collect(), size_mb: 30 }] };
+    one_pc("Cpu", "/intelcpu/0", "Intel Core i5-13600K", topology, &s)
+}
+
+#[test]
+fn intel_temperatures_ignore_the_distance_to_tjmax_sensors() {
+    for temp in [32.0, 60.0, 92.0] {
+        for (p, e) in [(6usize, 0usize), (8, 4)] {
+            let monitor = intel(p, e, temp, 10.0, 100.0);
+            let cpu = component(&monitor, "cpu");
+            assert_eq!(monitor.latest(cpu.high), Some(temp), "{p}P+{e}E high at {temp}");
+            assert_eq!(monitor.latest(cpu.avg), Some(temp), "{p}P+{e}E avg at {temp}");
+            assert_eq!(monitor.latest(cpu.low), Some(temp), "{p}P+{e}E low at {temp}");
+            assert!(!cpu.rows.iter().any(|r| r.label.contains("Distance to TjMax")), "no distance rows");
+        }
+    }
+}
+
+#[test]
+fn intel_cores_carry_clock_usage_and_package_power() {
+    for (p, e) in [(6usize, 0usize), (8, 4)] {
+        let monitor = intel(p, e, 50.0, 10.0, 100.0);
+        let cpu = component(&monitor, "cpu");
+        assert_eq!(cpu.dies.len(), 1);
+        assert_eq!(cpu.dies[0].row.label, "Cores", "Intel die is not labelled CCD");
+        let cores = &cpu.dies[0].cores;
+        assert_eq!(cores.len(), p + e, "every core is listed");
+        for (i, core) in cores.iter().enumerate() {
+            assert_eq!(monitor.latest(core.clock.expect("a core clock")), Some(1000.0 + i as f32), "core {i} clock");
+            assert_eq!(monitor.latest(core.usage), Some(if i < p { 10.0 } else { 100.0 }), "core {i} usage");
+        }
+        assert!(
+            cpu.extras.iter().any(|e| matches!(e, Extra::Reading { label, .. } if label == "Package")),
+            "package power is shown",
+        );
+    }
+}
+
+#[test]
+fn a_two_fan_graphics_card_still_shows_its_fan() {
+    let sensors: Vec<(String, String, f32)> = [
+        ("GPU Core", "Temperature", 55.0),
+        ("GPU Core", "Load", 30.0),
+        ("GPU Core", "Clock", 2500.0),
+        ("GPU Fan 1", "Fan", 1400.0),
+        ("GPU Fan 2", "Fan", 1390.0),
+    ]
+    .iter()
+    .map(|(n, k, v)| (n.to_string(), k.to_string(), *v))
+    .collect();
+    let monitor = one_pc("GpuNvidia", "/gpu-nvidia/0", "NVIDIA GeForce RTX 4070", Topology::default(), &sensors);
+    let gpu = component(&monitor, "gpu0");
+    assert!(
+        gpu.extras.iter().any(|e| matches!(e, Extra::Reading { label, .. } if label == "Fan")),
+        "a multi-fan card still shows a fan reading",
+    );
+}

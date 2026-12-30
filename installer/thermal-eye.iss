@@ -50,7 +50,7 @@ Name: "{autoprograms}\Thermal Eye"; Filename: "{app}\thermal-eye.exe"
 Name: "{autodesktop}\Thermal Eye"; Filename: "{app}\thermal-eye.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\thermal-eye-sensors.exe"; Parameters: "--register-task"; Flags: runhidden waituntilterminated; \
+Filename: "{app}\thermal-eye.exe"; Parameters: "--helper --register-task"; Flags: runhidden waituntilterminated; \
     StatusMsg: "Setting up sensor access..."
 ; As the signed-in user: the startup entry belongs to them, not to the elevated installer.
 Filename: "{app}\thermal-eye.exe"; Parameters: "--autostart on"; Tasks: autostart; Check: not IsUpdate; \
@@ -64,7 +64,7 @@ Filename: "{app}\thermal-eye.exe"; Flags: nowait runasoriginaluser; Check: IsUpd
 
 [UninstallRun]
 Filename: "{app}\thermal-eye.exe"; Parameters: "--autostart off"; Flags: runhidden; RunOnceId: "RemoveStartupEntry"
-Filename: "{app}\thermal-eye-sensors.exe"; Parameters: "--unregister-task"; Flags: runhidden; RunOnceId: "RemoveTask"
+Filename: "{app}\thermal-eye.exe"; Parameters: "--helper --unregister-task"; Flags: runhidden; RunOnceId: "RemoveTask"
 
 [UninstallDelete]
 ; Inno only removes folders it created, which misses a folder from an older setup.

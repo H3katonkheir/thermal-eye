@@ -1,0 +1,3 @@
+# Setup does not install Microsoft's Visual C++ runtime, so the app brings its own.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

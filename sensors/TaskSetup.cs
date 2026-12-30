@@ -1,5 +1,6 @@
 // Registers the scheduled task that lets the widget start this helper elevated,
-// with no UAC prompt. The installer calls this once.
+// with no UAC prompt. The installer calls this once. The task runs the app's own
+// launcher, which starts the helper: see src/launcher.rs.
 //
 // The task runs as administrator without asking, so it must never point at a file
 // an unelevated program could replace, or that program would gain admin rights
@@ -22,8 +23,9 @@ static class TaskSetup
         if (!exe.StartsWith(protectedRoot, StringComparison.OrdinalIgnoreCase)) return NotInProgramFiles;
 
         // Beside the exe, for the same reason: schtasks reads this file elevated.
-        var definition = Path.Combine(Path.GetDirectoryName(exe)!, "task.xml");
-        File.WriteAllText(definition, TaskXml(exe), Encoding.Unicode);
+        var folder = Path.GetDirectoryName(exe)!;
+        var definition = Path.Combine(folder, "task.xml");
+        File.WriteAllText(definition, TaskXml(Path.Combine(folder, "thermal-eye.exe")), Encoding.Unicode);
         try { return Schtasks("/create", "/f", "/tn", TaskName, "/xml", definition); }
         finally { File.Delete(definition); }
     }
@@ -51,7 +53,7 @@ static class TaskSetup
 
     // No triggers: the widget starts it on demand. The time limit is off because
     // tasks are otherwise stopped after three days.
-    static string TaskXml(string exe)
+    static string TaskXml(string launcher)
     {
         var user = WindowsIdentity.GetCurrent().User!.Value;
         return $"""
@@ -77,8 +79,8 @@ static class TaskSetup
               </Settings>
               <Actions Context="Author">
                 <Exec>
-                  <Command>{SecurityElement.Escape(exe)}</Command>
-                  <Arguments>--pipe {PipeName}</Arguments>
+                  <Command>{SecurityElement.Escape(launcher)}</Command>
+                  <Arguments>--helper --pipe {PipeName}</Arguments>
                 </Exec>
               </Actions>
             </Task>

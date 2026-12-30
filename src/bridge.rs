@@ -176,6 +176,7 @@ impl Shared {
 pub fn start(monitor: Arc<Mutex<Monitor>>, ctx: egui::Context, elevation: Elevation, check_updates: bool) -> Sender<Command> {
     let (commands, inbox) = channel();
     let updates = update::start(monitor.clone(), ctx.clone(), check_updates);
+    record::start(monitor.clone());
     let shared = Shared { monitor, ctx, updates };
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
@@ -538,7 +539,6 @@ fn read_stream(
         for &byte in &chunk[..received as usize] {
             if byte == b'\n' {
                 shared.update(|monitor| monitor.ingest(&line));
-                record::store(&shared.monitor);
                 line.clear();
             } else {
                 line.push(byte);

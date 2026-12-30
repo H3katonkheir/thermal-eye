@@ -8,7 +8,8 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL, LOCALE_SLIST};
 use windows::core::PCWSTR;
@@ -229,6 +230,17 @@ pub fn init() -> Energy {
     let mut disk = DISK.lock().unwrap();
     (disk.folder, disk.unread) = (Some(folder), true);
     disk.earlier().unwrap_or_default()
+}
+
+/// Starts writing what the monitor has ready. On a thread of its own, because a busy drive
+/// takes its time, and the readings must not wait for it.
+pub fn start(monitor: Arc<Mutex<Monitor>>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            store(&monitor);
+        }
+    });
 }
 
 /// Writes what the monitor has ready. Never call this while holding the monitor.

@@ -30,6 +30,8 @@
 - **Every core:** open the CPU row to see how busy each core is, with its clock, and its
   power or temperature, grouped by die.
 - **Compact view:** a small window that stays out of the way, and can stay on top.
+- **Any size:** press **Ctrl** with **+** or **−** to make the whole window larger or
+  smaller, and **Ctrl** with **0** to go back.
 - **In the tray:** the highest reading of your CPU, graphics card, RAM and drives sits by
   the clock, with every component in its tooltip. Any part that gets too warm takes its
   place, in amber or red. Click it to bring the window back. Windows hides new tray icons
@@ -139,7 +141,8 @@ bin after the spans. **Undo** takes its place for ten seconds.
   card shows its fastest fan.
 
 Everything also works from the keyboard: Tab moves between the controls, Space or Enter
-presses them, and Esc leaves Settings. Screen readers such as Narrator can read out every
+presses them, Esc leaves Settings, and Ctrl with +, − or 0 zooms. Zooming in stops where the
+full view would no longer fit your screen. Screen readers such as Narrator can read out every
 row.
 
 ### Power and energy

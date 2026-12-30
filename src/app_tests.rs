@@ -135,14 +135,16 @@ impl Harness {
         // The window as last sized, or room to spare before the first frame.
         let width = if self.width() > 0.0 { self.width() } else { 800.0 };
         self.seconds += 1.0 / 60.0;
+        // As in the app, a new zoom only shows in the input of the frame after.
+        let zoom = self.ctx.zoom_factor();
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, self.screen_height))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, self.screen_height / zoom))),
             time: Some(self.seconds),
             events,
             ..Default::default()
         };
         let info = input.viewports.entry(ViewportId::ROOT).or_default();
-        info.monitor_size = Some(vec2(2560.0, self.screen_height));
+        info.monitor_size = Some(vec2(2560.0, self.screen_height) / zoom);
 
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
@@ -205,9 +207,23 @@ impl Harness {
     }
 
     fn key(&mut self, key: Key) {
+        self.key_with(key, Modifiers::NONE);
+    }
+
+    fn key_with(&mut self, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
-            self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+            self.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
         }
+    }
+
+    /// Presses Ctrl and a key, and waits for the window to follow.
+    fn ctrl(&mut self, key: Key) {
+        self.key_with(key, Modifiers::CTRL | Modifiers::COMMAND);
+        self.frame(Vec::new());
+    }
+
+    fn zoom(&self) -> (u32, f32) {
+        (self.app.config.zoom, self.ctx.zoom_factor())
     }
 
     /// Rests the pointer somewhere, with tooltips set to appear at once.
@@ -384,6 +400,84 @@ fn a_tall_window_is_capped_to_the_screen_and_scrolls() {
     widget.screen_height = 800.0;
     widget.frame(Vec::new());
     assert!(widget.height() <= 800.0 - SCREEN_MARGIN);
+}
+
+#[test]
+fn ctrl_with_plus_minus_and_zero_zooms_the_whole_window() {
+    let mut widget = Harness::new(Config::default());
+    let size = widget.app.requested_size;
+    for (key, percent) in
+        [(Key::Plus, 110), (Key::Equals, 120), (Key::Minus, 110), (Key::Num0, 100), (Key::Minus, 90), (Key::Num0, 100)]
+    {
+        widget.commands.clear();
+        widget.ctrl(key);
+        assert_eq!(widget.zoom(), (percent, percent as f32 / 100.0));
+        // The same size in points, asked for again now that points are larger.
+        assert_eq!(widget.commands, [ViewportCommand::InnerSize(size)], "at {percent}%");
+    }
+    widget.key(Key::Plus);
+    assert_eq!(widget.zoom().0, 100, "not without Ctrl");
+}
+
+#[test]
+fn zoom_works_in_the_compact_view_and_is_kept() {
+    let mut widget = Harness::new(Config { compact: true, ..Config::default() });
+    widget.ctrl(Key::Plus);
+    let mut widget = Harness::new(widget.app.config.clone());
+    assert_eq!(widget.zoom(), (110, 1.1));
+    widget.click_icon(icon::FULL);
+    assert_eq!(widget.zoom(), (110, 1.1));
+}
+
+#[test]
+fn zoom_stops_where_the_full_view_would_not_fit_the_screen() {
+    let expanded = keys(&["cpu", "gpu0", "ram", "storage", "system"]);
+    for screen_height in [600.0, 800.0, 1080.0, 1400.0, 2160.0] {
+        let mut widget = Harness::new(Config { expanded: expanded.clone(), graph_open: true, ..Config::default() });
+        widget.screen_height = screen_height;
+        // As tall as it gets: two notices, and a graph with power.
+        widget.app.config.metrics.power = true;
+        widget.after(|monitor| {
+            monitor.pawnio = PawnIo::Missing;
+            monitor.update = UpdateState::Ready("10.10.10".into());
+        });
+        (0..40).for_each(|_| widget.ctrl(Key::Plus));
+        let (percent, factor) = widget.zoom();
+        assert!((100..=MOST_ZOOM).contains(&percent));
+        for settings in [false, true] {
+            widget.app.settings_open = settings;
+            (0..3).for_each(|_| widget.frame(Vec::new()));
+            let height = widget.height() * factor;
+            // On the smallest screens it doesn't fit without zoom either.
+            assert!(percent == 100 || height <= screen_height - SCREEN_MARGIN + factor, "{height} of {screen_height}");
+        }
+        (0..40).for_each(|_| widget.ctrl(Key::Minus));
+        assert_eq!(widget.zoom().0, LEAST_ZOOM);
+    }
+}
+
+#[test]
+fn a_zoom_that_no_longer_fits_is_brought_back() {
+    for (zoom, most) in [(0, LEAST_ZOOM), (100, 100), (250, 240), (u32::MAX, 240)] {
+        assert_eq!(Harness::new(Config { zoom, ..Config::default() }).zoom(), (most, most as f32 / 100.0));
+    }
+}
+
+#[test]
+fn a_window_in_a_corner_makes_room_for_zoom_and_goes_back() {
+    let mut widget = Harness::new(Config::default());
+    let corner = pos2(1000.0 - WIDTH, 760.0 - INITIAL_HEIGHT);
+    widget.app.place = placed(&widget, corner.x, corner.y);
+    widget.ctrl(Key::Plus);
+    let size = widget.app.requested_size * 1.1;
+    let moved = (pos2(1000.0, 760.0) - size).round();
+    assert!(widget.commands.contains(&ViewportCommand::OuterPosition(moved / 1.1)));
+
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 760.0));
+    widget.app.place = Some(Place { window: Rect::from_min_size(moved, size), screen });
+    widget.commands.clear();
+    widget.ctrl(Key::Num0);
+    assert!(widget.commands.contains(&ViewportCommand::OuterPosition(corner)));
 }
 
 #[test]
@@ -1162,6 +1256,22 @@ fn the_window_fits_the_settings() {
 }
 
 #[test]
+fn settings_zoom_and_say_how_far_it_goes() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    assert!(widget.shows_part("100%, or press Ctrl"));
+    widget.click_text("Larger");
+    assert_eq!(widget.zoom(), (110, 1.1));
+    assert!(widget.shows_part("110%"));
+    (0..20).for_each(|_| widget.click_text("Larger"));
+    assert!(widget.shows_part("the most that fits"));
+    widget.click_text("Reset");
+    (0..5).for_each(|_| widget.click_text("Smaller"));
+    assert_eq!(widget.zoom().0, LEAST_ZOOM);
+    assert!(widget.shows_part("the least there is"));
+}
+
+#[test]
 fn settings_can_be_left_in_several_ways() {
     let ways: [fn(&mut Harness); 3] =
         [|widget| widget.click_icon(icon::SETTINGS), |widget| widget.key(Key::Escape), |widget| widget.click_icon(icon::GRAPH)];
@@ -1687,14 +1797,41 @@ const COLUMN_SETS: [(bool, bool, bool, bool); 4] =
 
 /// Every text drawn fits the window and none overlaps another.
 fn assert_tidy(widget: &Harness, case: &str) {
+    assert_tidy_within(widget, 7.0, case);
+}
+
+fn assert_tidy_within(widget: &Harness, margin: f32, case: &str) {
     let width = widget.width();
     let drawn: Vec<_> = widget.drawn.iter().filter(|(text, _)| !text.trim().is_empty()).collect();
     for (text, rect) in &drawn {
-        assert!(rect.left() >= 7.0 && rect.right() <= width - 7.0, "{case}: {text:?} reaches the edge of a {width} wide window");
+        assert!(
+            rect.left() >= margin && rect.right() <= width - margin,
+            "{case}: {text:?} reaches the edge of a {width} wide window"
+        );
     }
     for (index, (a, a_rect)) in drawn.iter().enumerate() {
         for (b, b_rect) in &drawn[index + 1..] {
             assert!(!a_rect.intersects(*b_rect), "{case}: {a:?} at {a_rect:?} overlaps {b:?} at {b_rect:?}");
+        }
+    }
+}
+
+#[test]
+fn every_zoom_fits_its_text() {
+    for zoom in (LEAST_ZOOM..=200).step_by(ZOOM_STEP as usize) {
+        for (compact, settings) in [(true, false), (false, true), (false, false)] {
+            for (hot, max, cool, min) in [(false, false, false, false), (true, true, true, true)] {
+                let columns = shown(hot, max, cool, min);
+                let expanded = keys(&["cpu", "system"]);
+                let mut widget = Harness::new(Config { zoom, compact, columns, expanded, graph_open: true, ..Config::default() });
+                widget.app.settings_open = settings;
+                widget.after(|monitor| monitor.pawnio = PawnIo::Missing);
+                widget.frame(Vec::new());
+                assert_eq!(widget.zoom().0, zoom);
+                // Letters keep to whole pixels, so their widths differ a little with the zoom.
+                let case = format!("{zoom}%, compact {compact}, settings {settings}, all columns {hot}");
+                assert_tidy_within(&widget, 1.0, &case);
+            }
         }
     }
 }

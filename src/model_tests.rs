@@ -643,6 +643,13 @@ fn energy_goes_by_the_time_between_readings_and_leaves_out_pauses() {
     let used = |monitor: &Monitor| monitor.energy.on(moment.day);
     assert!((used(&monitor) - 150.0).abs() < 0.1, "an hour at 150 W, not {}", used(&monitor));
     assert!((monitor.energy.of(moment.day, "cpu") - 100.0).abs() < 0.1);
+    // Every span is as long as it says, although it has half as many readings.
+    let power = monitor.power.clone().unwrap();
+    for (seconds, expected) in [(300, 12.5), (900, 37.5), (3600, 150.0), (6 * 3600, 150.0)] {
+        let used = monitor.used(power.energy, seconds);
+        assert!((used - expected).abs() < 0.2, "{used} Wh in {seconds} s");
+        assert!((monitor.used(power.parts[0].energy, seconds) * 1.5 - expected).abs() < 0.2);
+    }
 
     read_at(&mut monitor, at(8 * 3600), moment, &[(CPU_POWER, 100.0)]);
     assert!(used(&monitor) < 150.2, "nobody knows about the night");
@@ -667,6 +674,17 @@ fn with_power(cpu: &str, cards: &[(&str, &str, &str, &[&str])]) -> Monitor {
     monitor
 }
 
+/// Readings of a monitor from `with_power`, a second apart: the processor's watts, and
+/// those of one sensor for each card.
+fn seconds_of(monitor: &mut Monitor, seconds: u32, cpu: Option<f32>, cards: &[f32]) {
+    let moment = Moment { day: Day::new(2026, 12, 30), minute: 0 };
+    let values: Vec<_> = std::iter::once(cpu).chain(cards.iter().flat_map(|watts| [Some(50.0), Some(*watts)])).collect();
+    for _ in 0..seconds {
+        let now = monitor.last_values.unwrap_or_else(Instant::now) + Duration::from_secs(1);
+        monitor.apply_values(&values, now, moment);
+    }
+}
+
 #[test]
 fn graphics_inside_the_processor_do_not_count_twice() {
     for (id, name, kind, power) in [
@@ -674,10 +692,43 @@ fn graphics_inside_the_processor_do_not_count_twice() {
         ("/gpu-amd/0", "AMD Radeon(TM) Graphics", "GpuAmd", "GPU Core"),
         ("/gpu-amd/0", "AMD Radeon 780M Graphics", "GpuAmd", "GPU Core"),
     ] {
-        let monitor = with_power("Some CPU", &[(id, name, kind, &[power]), ("/gpu-nvidia/0", "NVIDIA GeForce RTX 4070", "GpuNvidia", &["GPU Package"])]);
-        let titles: Vec<_> = monitor.power.unwrap().parts.into_iter().map(|part| part.title).collect();
-        assert_eq!(titles, ["CPU", "GPU 2"], "{name}");
+        let card = ("/gpu-nvidia/0", "NVIDIA GeForce RTX 4070", "GpuNvidia", &["GPU Package"][..]);
+        let mut monitor = with_power("Some CPU", &[(id, name, kind, &[power]), card]);
+        // The first reading of a processor is blank.
+        seconds_of(&mut monitor, 1, Some(0.0), &[15.0, 200.0]);
+        seconds_of(&mut monitor, 60, Some(60.0), &[15.0, 200.0]);
+        let total = monitor.power.as_ref().unwrap().total;
+        assert_eq!(monitor.latest(total), Some(260.0), "{name}");
+        let day = Day::new(2026, 12, 30);
+        assert_eq!(monitor.energy.of(day, "gpu0"), 0.0, "{name}");
+        assert!((monitor.energy.of(day, "gpu1") - 200.0 / 60.0).abs() < 0.01, "{name}");
     }
+}
+
+#[test]
+fn graphics_inside_the_processor_count_while_it_says_nothing() {
+    let graphics: &[_] = &[("/gpu-amd/0", "AMD Radeon 780M Graphics", "GpuAmd", &["GPU Core"][..])];
+    let mut monitor = with_power("Some CPU", graphics);
+    let day = Day::new(2026, 12, 30);
+    seconds_of(&mut monitor, 3600 + CPU_SILENT, Some(0.0), &[15.0]);
+    let total = monitor.power.as_ref().unwrap().total;
+    assert_eq!(monitor.latest(total), Some(15.0));
+    let used = monitor.energy.of(day, "gpu0");
+    assert!((used - 15.0).abs() < 0.01, "{used}");
+
+    // The driver came along.
+    seconds_of(&mut monitor, 1, Some(60.0), &[15.0]);
+    assert_eq!(monitor.latest(total), Some(60.0));
+    assert_eq!(monitor.energy.of(day, "gpu0"), used);
+
+    // A processor without such a sensor is not waited for.
+    let schema = r#"{"t":"schema","admin":false,"hardware":[{"id":"/gpu-amd/0","name":"AMD Radeon 780M Graphics","type":"GpuAmd"}],
+        "sensors":[{"id":"/gpu-amd/0/load/0","hw":"/gpu-amd/0","name":"GPU Core","kind":"Load"},
+        {"id":"/gpu-amd/0/power/0","hw":"/gpu-amd/0","name":"GPU Core","kind":"Power"}]}"#;
+    let mut monitor = Monitor::new(Topology::default());
+    monitor.ingest(schema.as_bytes());
+    monitor.apply_values(&[Some(50.0), Some(15.0)], Instant::now(), Moment { day, minute: 0 });
+    assert_eq!(monitor.latest(monitor.power.as_ref().unwrap().total), Some(15.0));
 }
 
 #[test]

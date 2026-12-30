@@ -146,7 +146,8 @@ row.
 The **Power** row adds up the CPU and the graphics card, going by their own sensors. It is
 less than the whole PC uses: drives, fans, the motherboard, the screen and what the power
 supply loses have no sensor. The row names what it counts, so without the PawnIO driver it
-says **GPU only**. Graphics inside the CPU are part of the CPU's figure.
+says **GPU only**. Graphics inside the CPU are part of the CPU's figure, and count by
+themselves only while the CPU gives none.
 
 Avg shows the watts right now, Max and Min those of the selected span, and the figure at
 the end is the energy used today. Open the row for each part, the last 7 and 30 days, and a

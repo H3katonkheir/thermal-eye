@@ -35,7 +35,7 @@ pub(super) enum Item<'a> {
     /// What each part draws, under a heading, and how tall that is.
     PowerParts(&'a Power, f32),
     /// What was used on each of the last days.
-    Days(&'a Power),
+    Days,
     Space(f32),
 }
 
@@ -48,7 +48,7 @@ impl Item<'_> {
             Item::Extras(values) => values.len().div_ceil(EXTRA_COLUMNS) as f32 * EXTRA_H,
             Item::Power(_) => grid.size.row_h,
             Item::PowerParts(_, height) => *height,
-            Item::Days(_) => power::DAYS_H,
+            Item::Days => power::DAYS_H,
             Item::Space(height) => *height,
         }
     }
@@ -126,7 +126,7 @@ impl ThermalEye {
         match item {
             Item::Component(_) | Item::Power(_) | Item::Space(_) => {}
             Item::PowerParts(power, _) => self.power_parts(ui, grid, monitor, rect, power),
-            Item::Days(power) => power::days(ui, grid, monitor, rect, power),
+            Item::Days => power::days(ui, grid, monitor, rect),
             Item::Sensor(sensor) => self.sensor_row(ui, grid, monitor, &response, sensor),
             Item::Cores(cores, height) => self.core_map(ui, grid, monitor, rect, cores, *height),
             Item::Extras(values) => {

@@ -30,6 +30,9 @@ const RAM_WARNING: f32 = 65.0;
 const COOLED_BY: f32 = 3.0;
 /// Readings come every second. A pause of more seconds than this shows in the history.
 const MISSED: u64 = 5;
+/// Samples without the CPU's power before its graphics count by themselves. The first
+/// reading is always blank, because the library needs two to tell the power.
+const CPU_SILENT: u32 = 10;
 /// Samples without a CPU temperature before something must be wrong.
 const BLANK: u32 = 30;
 
@@ -254,16 +257,29 @@ pub struct Part<'a> {
 pub struct Power {
     /// The parts together.
     pub total: SeriesId,
+    /// What they used in each sample together, in joules, and the seconds that it took.
+    pub energy: SeriesId,
+    clock: SeriesId,
     pub parts: Vec<PowerPart>,
+    /// The processor, whose figure covers the graphics inside it.
+    cpu: Option<SeriesId>,
+    /// Samples in a row without that figure.
+    cpu_silent: u32,
 }
 
-/// A component that says what it draws, and is not part of another that does.
+/// A component that says what it draws.
 #[derive(Clone, Debug)]
 pub struct PowerPart {
     pub key: String,
     pub kind: Kind,
     pub title: String,
+    /// Watts that count in the total.
     pub series: SeriesId,
+    /// Joules in each sample.
+    pub energy: SeriesId,
+    /// The sensor of graphics inside the processor. It only counts while the processor
+    /// says nothing, or it would count twice.
+    inside: Option<SeriesId>,
 }
 
 /// Progress of the updater. Versions are the release being offered.
@@ -390,6 +406,11 @@ impl Monitor {
 
     /// Applies one line of the helper's stream.
     pub fn ingest(&mut self, line: &[u8]) {
+        self.ingest_at(line, Instant::now(), Moment::now());
+    }
+
+    /// The same, as if it came in at another time.
+    pub fn ingest_at(&mut self, line: &[u8], now: Instant, moment: Moment) {
         match serde_json::from_slice(line) {
             Ok(Message::Schema { admin, hardware, sensors }) => {
                 self.elevated = admin;
@@ -406,7 +427,7 @@ impl Monitor {
                 if matches!(self.link, Link::Starting) {
                     self.link = Link::Connected { elevated: self.elevated };
                 }
-                self.apply_values(&v, Instant::now(), Moment::now());
+                self.apply_values(&v, now, moment);
             }
             Ok(Message::Log { message }) => logfile::write(format!("Helper: {message}")),
             Err(e) => logfile::write(format!("Unreadable message from the helper: {e}")),
@@ -497,6 +518,14 @@ impl Monitor {
         }
         let is_blank = |sensor: &SeriesId| self.history.pending(*sensor).is_nan();
         self.cpu_blank = if self.cpu_temperatures.iter().all(is_blank) { self.cpu_blank + 1 } else { 0 };
+        if let Some(Power { parts, cpu: Some(cpu), cpu_silent, .. }) = &mut self.power {
+            *cpu_silent = if self.history.pending(*cpu).is_nan() { *cpu_silent + 1 } else { 0 };
+            for part in parts.iter().filter(|_| *cpu_silent >= CPU_SILENT) {
+                if let Some(sensor) = part.inside {
+                    self.history.set(part.series, self.history.pending(sensor));
+                }
+            }
+        }
         for rule in &self.derived {
             self.history.set(rule.out, rule.compute(&self.history));
         }
@@ -507,12 +536,17 @@ impl Monitor {
             }
         }
         // Nobody knows what the parts drew while nothing came in.
-        let hours = if missed > MISSED { 1.0 } else { passed.as_secs_f64() } / 3600.0;
-        for part in self.power.iter().flat_map(|power| &power.parts) {
-            let watts = self.history.pending(part.series);
-            if !watts.is_nan() && hours > 0.0 {
-                self.energy.add(moment.day, &part.key, f64::from(watts) * hours);
+        let seconds = if missed > MISSED { 1.0 } else { passed.as_secs_f64() };
+        if let Some(power) = &self.power {
+            for part in &power.parts {
+                let joules = f64::from(self.history.pending(part.series)) * seconds;
+                if joules > 0.0 {
+                    self.energy.add(moment.day, &part.key, joules / 3600.0);
+                }
+                self.history.set(part.energy, joules as f32);
             }
+            self.history.set(power.energy, self.history.pending(power.total) * seconds as f32);
+            self.history.set(power.clock, seconds as f32);
         }
         self.recorder.take(&self.history, moment);
         self.history.commit();
@@ -532,9 +566,10 @@ impl Monitor {
         self.link == Link::Connected { elevated: true } && self.pawnio == PawnIo::Installed && self.cpu_blank >= BLANK
     }
 
-    /// Watt-hours used in the last `seconds`, as far as the readings go.
-    pub fn used(&self, series: SeriesId, seconds: u32) -> f64 {
-        self.history.series(series).sum(seconds) / 3600.0
+    /// Watt-hours used in the last `seconds`, as far as the readings go, by a series of joules.
+    pub fn used(&self, energy: SeriesId, seconds: u32) -> f64 {
+        let Some(power) = &self.power else { return 0.0 };
+        self.history.series(energy).sum(self.history.series(power.clock), seconds) / 3600.0
     }
 
     /// Without `now` while nothing comes in: an old reading looks just like a live one.
@@ -1036,16 +1071,28 @@ impl<'a> Builder<'a> {
 
     /// What the parts draw together. Graphics inside the processor are in its own figure.
     fn power(&mut self) -> Option<Power> {
-        let part = |c: &Component| {
-            Some(PowerPart { key: c.key.clone(), kind: c.kind, title: c.title.clone(), series: c.power? })
-        };
-        let counted = self.components.iter().filter(|c| !self.integrated.contains(&c.key));
-        let parts: Vec<PowerPart> = counted.filter_map(part).collect();
+        let cpu = self.components.iter().find(|c| c.kind == Kind::Cpu).and_then(|c| c.power);
+        let history = &mut *self.history;
+        let mut parts = Vec::new();
+        for component in &self.components {
+            let Some(sensor) = component.power else { continue };
+            let key = &component.key;
+            let inside = (cpu.is_some() && self.integrated.contains(key)).then_some(sensor);
+            parts.push(PowerPart {
+                key: key.clone(),
+                kind: component.kind,
+                title: component.title.clone(),
+                series: if inside.is_some() { history.id(&format!("{key}/power")) } else { sensor },
+                energy: history.id(&format!("{key}/energy")),
+                inside,
+            });
+        }
         if parts.is_empty() {
             return None;
         }
+        let [energy, clock] = ["power/energy", "power/clock"].map(|key| history.id(key));
         let total = self.derive("power/total", Rule::Sum(parts.iter().map(|part| part.series).collect()));
-        Some(Power { total, parts })
+        Some(Power { total, energy, clock, parts, cpu, cpu_silent: 0 })
     }
 
     /// What goes on record: every temperature but those of single cores, and what each

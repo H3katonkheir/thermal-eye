@@ -2,7 +2,7 @@
 
 use super::table::{Item, NAME_GAP, OPENED_BOTTOM, OPENED_TOP, SENSOR_H, missing};
 use super::*;
-use crate::day::Moment;
+use crate::day::{Day, Moment};
 
 /// Of the headings over the parts.
 const HEAD_H: f32 = 22.0;
@@ -15,6 +15,8 @@ const DAY_BAR_W: f32 = 9.0;
 /// Between the columns of the parts, and the least room for a watt figure in the table.
 const COLUMN: f32 = 68.0;
 pub(super) const TOGETHER: &str = "Together";
+const OTHER: &str = "No longer in the PC";
+const OTHER_COLOR: Color32 = MUTED;
 
 impl ThermalEye {
     /// The power row and what it shows when opened.
@@ -31,7 +33,7 @@ impl ThermalEye {
         items.push(Item::Extras(totals.map(|(label, days)| (label.to_owned(), used(days))).to_vec()));
         // One bar tells nothing that the line above doesn't.
         if (1..DAYS).any(|ago| monitor.energy.on(today.before(ago)) > 0.0) {
-            items.push(Item::Days(power));
+            items.push(Item::Days);
         }
         items.push(Item::Space(OPENED_BOTTOM));
         items
@@ -109,12 +111,13 @@ impl ThermalEye {
             write(ui.painter(), pos2(right(column), line), Align::Max, head, body(SMALL), SOFT);
         }
 
-        let parts = power_parts(monitor, power).map(|part| (part.title.as_str(), part.series, Some(component_color(part.kind))));
+        let parts = power_parts(monitor, power)
+            .map(|part| (part.title.as_str(), part.series, part.energy, Some(component_color(part.kind))));
         let mut rows: Vec<_> = parts.collect();
         if rows.len() > 1 {
-            rows.push((TOGETHER, power.total, None));
+            rows.push((TOGETHER, power.total, power.energy, None));
         }
-        for (index, (title, series, color)) in rows.into_iter().enumerate() {
+        for (index, (title, series, joules, color)) in rows.into_iter().enumerate() {
             let row = Rect::from_min_size(rect.min + vec2(0.0, HEAD_H + SENSOR_H * index as f32), vec2(rect.width(), SENSOR_H));
             let line = baseline(row.center().y, MEDIUM);
             let name = row.left() + grid.size.name;
@@ -126,7 +129,7 @@ impl ThermalEye {
 
             let stats = monitor.stats(series, self.config.window_seconds);
             let watts = |watts: Option<f32>| watts.map(|watts| format!("{watts:.0} W"));
-            let used = Some(energy(monitor.used(series, self.config.window_seconds)));
+            let used = Some(energy(monitor.used(joules, self.config.window_seconds)));
             let figures = [watts(stats.now), watts(stats.avg), watts(stats.high), used];
             let mut words = title.to_owned();
             for (column, (head, text)) in heads.iter().zip(figures).enumerate() {
@@ -182,8 +185,20 @@ fn round_up(watt_hours: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].map(|step| step * unit).into_iter().find(|top| watt_hours <= *top).unwrap_or(10.0 * unit)
 }
 
+/// What each component used on a day, with its name and colour, and in one figure what
+/// others did that are no longer in the PC.
+fn used_on(monitor: &Monitor, day: Day) -> Vec<(&str, Color32, f64)> {
+    let of = |c: &'_ Component| monitor.energy.of(day, &c.key);
+    let mut used: Vec<_> = monitor.components.iter().map(|c| (c.title.as_str(), component_color(c.kind), of(c))).collect();
+    let rest = monitor.energy.on(day) - used.iter().map(|(_, _, used)| used).sum::<f64>();
+    // Adding in another order can leave a trace of nothing.
+    used.push((OTHER, OTHER_COLOR, if rest > 0.001 { rest } else { 0.0 }));
+    used.retain(|(_, _, used)| *used > 0.0);
+    used
+}
+
 /// A bar for each of the last days, split into the parts.
-pub(super) fn days(ui: &Ui, grid: &Grid, monitor: &Monitor, rect: Rect, power: &Power) {
+pub(super) fn days(ui: &Ui, grid: &Grid, monitor: &Monitor, rect: Rect) {
     let today = Moment::now().day;
     let most = (0..DAYS).map(|ago| monitor.energy.on(today.before(ago))).fold(0.0, f64::max);
     let top = round_up(most);
@@ -208,18 +223,16 @@ pub(super) fn days(ui: &Ui, grid: &Grid, monitor: &Monitor, rect: Rect, power: &
     for ago in 0..DAYS {
         let day = today.before(ago);
         let slot = Rect::from_min_size(pos2(plot.right() - pitch * (ago + 1) as f32, plot.top()), vec2(pitch, plot.height()));
-        let used: Vec<_> =
-            power.parts.iter().map(|part| (part, monitor.energy.of(day, &part.key))).filter(|(_, used)| *used > 0.0).collect();
+        let used = used_on(monitor, day);
         let hovered = ui.rect_contains_pointer(slot.expand2(vec2(0.0, 6.0)));
         let mut bottom = plot.bottom();
-        for (index, (part, watt_hours)) in used.iter().enumerate() {
+        for (index, &(_, color, watt_hours)) in used.iter().enumerate() {
             let height = (watt_hours / top) as f32 * plot.height();
             let bar = Rect::from_x_y_ranges(Rangef::point(slot.center().x).expand(DAY_BAR_W / 2.0), bottom - height..=bottom);
             // Apart from the one below it, as long as something of it is left.
             let bar = if index > 0 && height > 2.0 { bar.with_max_y(bottom - 1.0) } else { bar };
             let is_last = index + 1 == used.len();
             let round = if is_last { (bar.height() / 2.0).min(2.0) as u8 } else { 0 };
-            let color = component_color(part.kind);
             let round = CornerRadius { nw: round, ne: round, ..CornerRadius::ZERO };
             painter.rect_filled(bar, round, if hovered { color.lerp_to_gamma(TEXT, 0.35) } else { color });
             bottom -= height;
@@ -227,7 +240,7 @@ pub(super) fn days(ui: &Ui, grid: &Grid, monitor: &Monitor, rect: Rect, power: &
 
         let name = if ago == 0 { "Today".to_owned() } else { day.name() };
         let mut help = vec![name.clone()];
-        help.extend(used.iter().map(|(part, watt_hours)| format!("{} {}", part.title, energy(*watt_hours))));
+        help.extend(used.iter().map(|(title, _, watt_hours)| format!("{title} {}", energy(*watt_hours))));
         match used.len() {
             0 => help.push("Nothing measured".to_owned()),
             1 => {}

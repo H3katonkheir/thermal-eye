@@ -137,16 +137,33 @@ impl Series {
         Stats { now: self.latest(), low: total.low, high: total.high, avg: total.avg() }
     }
 
-    /// All samples of the window added up. With one a second, that makes watts joules.
-    pub fn sum(&self, seconds: u32) -> f64 {
-        if seconds as usize <= FINE_SAMPLES {
-            let samples = self.fine.iter().rev().take(seconds as usize);
-            samples.filter(|sample| !sample.is_nan()).map(|&sample| f64::from(sample)).sum()
+    /// Adds up the samples of the last `seconds`, by the time that `clock` says each of
+    /// them stands for: with slow readings, fewer of them make up the same time.
+    pub fn sum(&self, clock: &Series, seconds: u32) -> f64 {
+        let seconds = f64::from(seconds);
+        let mut passed = 0.0;
+        let mut total = 0.0;
+        if seconds <= FINE_SAMPLES as f64 {
+            for (&sample, &time) in self.fine.iter().rev().zip(clock.fine.iter().rev()) {
+                if passed >= seconds {
+                    break;
+                }
+                passed += if time.is_nan() { 1.0 } else { f64::from(time) };
+                total += if sample.is_nan() { 0.0 } else { f64::from(sample) };
+            }
         } else {
-            let buckets = self.coarse.iter().rev().take((seconds / COARSE_SECONDS) as usize);
-            let full: f64 = buckets.filter(|b| b.count > 0).map(|b| f64::from(b.avg) * f64::from(b.count)).sum();
-            full + self.open_bucket.sum
+            total = self.open_bucket.sum;
+            for (bucket, time) in self.coarse.iter().rev().zip(clock.coarse.iter().rev()) {
+                if passed >= seconds {
+                    break;
+                }
+                let sum = |bucket: &Bucket| if bucket.count == 0 { 0.0 } else { f64::from(bucket.avg) * f64::from(bucket.count) };
+                // A gap is a second long.
+                passed += sum(time) + f64::from(COARSE_SECONDS - time.count);
+                total += sum(bucket);
+            }
         }
+        total
     }
 
     /// Evenly spaced values across the window, oldest first, `NaN` where there is
@@ -319,12 +336,29 @@ mod tests {
 
     #[test]
     fn sums_leave_out_the_gaps_in_every_window() {
-        let mut series = Series::default();
-        (0..7200).for_each(|i| series.push(if i % 2 == 0 { 100.0 } else { f32::NAN }));
+        let (mut series, mut clock) = (Series::default(), Series::default());
+        for i in 0..7200 {
+            series.push(if i % 2 == 0 { 100.0 } else { f32::NAN });
+            clock.push(if i % 3 == 0 { 1.0 } else { f32::NAN });
+        }
         series.push(30.0);
-        assert_eq!(series.sum(3), 130.0);
-        assert_eq!(series.sum(3600), 1799.0 * 100.0 + 30.0);
-        assert_eq!(series.sum(6 * 3600), 3600.0 * 100.0 + 30.0);
+        clock.push(1.0);
+        assert_eq!(series.sum(&clock, 3), 130.0);
+        assert_eq!(series.sum(&clock, 3600), 1799.0 * 100.0 + 30.0);
+        assert_eq!(series.sum(&clock, 6 * 3600), 3600.0 * 100.0 + 30.0);
+    }
+
+    #[test]
+    fn sums_go_back_as_far_as_the_clock_says() {
+        let (mut series, mut clock) = (Series::default(), Series::default());
+        // Ten hours, with a reading every two seconds.
+        for _ in 0..5 * 3600 {
+            series.push(200.0);
+            clock.push(2.0);
+        }
+        for seconds in [300, 3600, 6 * 3600] {
+            assert_eq!(series.sum(&clock, seconds), 100.0 * f64::from(seconds), "{seconds}");
+        }
     }
 
     #[test]

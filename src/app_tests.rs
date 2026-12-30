@@ -1628,6 +1628,12 @@ fn an_opened_power_row_shows_each_part_and_the_days() {
     widget.hover(pos2(end.right() - 6.0, end.top() - 12.0));
     assert!(widget.shows_part("CPU 400 Wh\nGPU 840 Wh\nTogether 1.24 kWh"), "{:?}", widget.drawn);
 
+    // A card that was taken out still counts, in the bars like in the totals.
+    let day = Moment::now().day;
+    widget.after(|monitor| monitor.energy.add(day, "gpu1", 60.0));
+    widget.frame(Vec::new());
+    assert!(widget.shows_part("GPU 840 Wh\nNo longer in the PC 60 Wh\nTogether 1.30 kWh"), "{:?}", widget.drawn);
+
     let live = Harness::new(Config { window_seconds: LIVE, expanded: keys(&[POWER]), ..Config::default() });
     assert!(live.shows("Now") && !live.shows_part("Used"));
 }

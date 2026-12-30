@@ -1,4 +1,4 @@
-//! The history plot: temperatures and usage in lanes of their own, over the same span.
+//! The history plot: temperatures, usage and power in lanes of their own, over the same span.
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -18,22 +18,45 @@ pub enum Measure {
     Avg,
     Hot,
     Usage,
+    Power,
 }
 
 impl Measure {
-    pub const ALL: [Self; 3] = [Self::Avg, Self::Hot, Self::Usage];
+    pub const ALL: [Self; 4] = [Self::Avg, Self::Hot, Self::Usage, Self::Power];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Avg => "Avg",
             Self::Hot => "Hot",
             Self::Usage => "Usage",
+            Self::Power => "Power",
+        }
+    }
+
+    /// Each scale has a lane of its own: temperatures, usage and power, from the top.
+    fn lane(self) -> usize {
+        match self {
+            Self::Avg | Self::Hot => 0,
+            Self::Usage => 1,
+            Self::Power => 2,
+        }
+    }
+
+    fn is_temperature(self) -> bool {
+        self.lane() == 0
+    }
+
+    fn format(self, value: f32) -> String {
+        match self {
+            Self::Avg | Self::Hot => format!("{value:.0}°"),
+            Self::Usage => format!("{value:.0}%"),
+            Self::Power => format!("{value:.0} W"),
         }
     }
 
     fn line_width(self) -> f32 {
         match self {
-            Self::Avg | Self::Usage => 1.0,
+            Self::Avg | Self::Usage | Self::Power => 1.0,
             Self::Hot => 2.0,
         }
     }
@@ -44,7 +67,7 @@ pub fn measure_button(ui: &Ui, rect: Rect, measure: Measure, on: bool) -> bool {
     let (response, color) = toggle_button(ui, rect, measure.title(), on);
     let sample = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 4.0), vec2(14.0, 8.0));
     let painter = ui.painter();
-    if measure == Measure::Usage {
+    if !measure.is_temperature() {
         painter.rect_filled(sample, CornerRadius::ZERO, color.gamma_multiply(0.25));
         painter.hline(sample.x_range(), sample.top(), Stroke::new(measure.line_width(), color));
     } else {
@@ -84,15 +107,19 @@ pub struct Plot<'a> {
 }
 
 const LEFT_AXIS: f32 = 42.0;
+/// The same with watts on it, which are longer.
+const LEFT_AXIS_POWER: f32 = 50.0;
 /// The least and most room for the names at the ends of the lines, and what is around them.
-const NAMES: Rangef = Rangef { min: 44.0, max: 100.0 };
+const NAMES: Rangef = Rangef { min: 38.0, max: 94.0 };
 const NAME_LEFT: f32 = 13.0;
-const NAME_RIGHT: f32 = 2.0;
+const NAME_RIGHT: f32 = 8.0;
 const TIME_AXIS: f32 = 22.0;
 const TOP: f32 = 8.0;
 const LANE_GAP: f32 = 14.0;
-/// Share of the height that usage takes when both lanes show.
-const USAGE_SHARE: f32 = 0.25;
+/// Height of a lane under the temperatures.
+const LOWER_LANE: f32 = 44.0;
+/// How much taller the graph is with a third lane.
+pub const EXTRA_LANE_H: f32 = LOWER_LANE + LANE_GAP;
 const LABEL_H: f32 = 13.0;
 pub const TOOLTIP_ROWS: usize = 12;
 
@@ -166,8 +193,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
     let painter = ui.painter().with_clip_rect(rect);
     let names = plot.lines.iter().map(|line| text_width(ui, &line.name, &body(SMALL)).ceil()).fold(0.0, f32::max);
     let right_axis = NAME_LEFT + NAMES.clamp(names) + NAME_RIGHT;
+    let has_power = plot.lines.iter().any(|line| line.measure == Measure::Power);
     let area = Rect::from_min_max(
-        pos2(rect.left() + LEFT_AXIS, rect.top() + TOP),
+        pos2(rect.left() + if has_power { LEFT_AXIS_POWER } else { LEFT_AXIS }, rect.top() + TOP),
         pos2(rect.right() - right_axis, rect.bottom() - TIME_AXIS),
     );
     if plot.lines.is_empty() {
@@ -183,7 +211,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
         }
         painter.text(pos2(x, area.bottom() + 6.0), Align2::CENTER_TOP, age(mark), body(SMALL), MUTED);
     }
-    let [temperatures, usage] = &lanes;
+    let [temperatures, usage, power] = &lanes;
     if let Some(lane) = temperatures {
         for rule in 0..=((lane.high - lane.low) / lane.step).round() as usize {
             let value = lane.low + lane.step * rule as f32;
@@ -194,6 +222,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
         lane.rule(&painter, 0.0, Some("0%".to_owned()));
         lane.rule(&painter, 50.0, temperatures.is_none().then(|| "50%".to_owned()));
         lane.rule(&painter, 100.0, Some("100%".to_owned()));
+    }
+    if let Some(lane) = power {
+        let is_tall = lane.rect.height() > 2.0 * LOWER_LANE;
+        for (rule, named) in [(0.0, true), (lane.step, is_tall), (lane.high, true)] {
+            lane.rule(&painter, rule, named.then(|| watts(rule)));
+        }
     }
 
     let limits = temperatures.as_ref().map(|lane| draw_thresholds(&painter, lane, plot)).unwrap_or_default();
@@ -216,36 +250,54 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
     }
 }
 
-fn lane_of<'a>(lanes: &'a [Option<Lane>; 2], line: &Line) -> Option<&'a Lane> {
-    lanes[(line.measure == Measure::Usage) as usize].as_ref()
+fn lane_of<'a>(lanes: &'a [Option<Lane>; 3], line: &Line) -> Option<&'a Lane> {
+    lanes[line.measure.lane()].as_ref()
 }
 
-/// The temperature and usage lanes. A kind of line with nothing to show leaves its room to the other.
-fn lanes(area: Rect, plot: &Plot) -> [Option<Lane>; 2] {
-    let of = |usage: bool| plot.lines.iter().filter(move |line| (line.measure == Measure::Usage) == usage);
-    let has = |usage: bool| of(usage).next().is_some();
-    let split = area.bottom() - (area.height() * USAGE_SHARE).round();
-    let (upper, lower) = if has(false) && has(true) {
-        (
-            Rect::from_min_max(area.min, pos2(area.right(), split - LANE_GAP)),
-            Rect::from_min_max(pos2(area.left(), split), area.max),
-        )
-    } else {
-        (area, area)
+fn watts(value: f32) -> String {
+    if value < 1000.0 { format!("{value} W") } else { format!("{} kW", value / 1000.0) }
+}
+
+/// The top of the power axis: the next round figure, which half of is round too.
+fn power_top(most: f32) -> f32 {
+    const TOPS: [f32; 13] = [10.0, 20.0, 50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0];
+    TOPS.into_iter().find(|top| most <= *top).unwrap_or((most / 1000.0).ceil() * 1000.0)
+}
+
+/// The lanes with something to show. Those under the temperatures are low, and share the height without them.
+fn lanes(area: Rect, plot: &Plot) -> [Option<Lane>; 3] {
+    let of = |lane: usize| plot.lines.iter().filter(move |line| line.measure.lane() == lane);
+    let has = [0, 1, 2].map(|lane| of(lane).next().is_some());
+    let count = has.iter().filter(|has| **has).count().max(1) as f32;
+    let free = area.height() - LANE_GAP * (count - 1.0);
+    let heights = match has[0] {
+        true => [free - LOWER_LANE * (count - 1.0), LOWER_LANE, LOWER_LANE],
+        false => [0.0, (free / count).round(), (free / count).round()],
     };
-    let readings = of(false).flat_map(|line| line.points.iter().copied()).filter(|value| !value.is_nan());
-    let values = readings.chain(plot.thresholds.iter().map(|threshold| threshold.value));
+    let mut top = area.top();
+    let mut place = |lane: usize| {
+        has[lane].then(|| {
+            let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), heights[lane]));
+            top = rect.bottom() + LANE_GAP;
+            rect
+        })
+    };
+    let [upper, usage, power] = [place(0), place(1), place(2)];
+    let readings = |lane: usize| of(lane).flat_map(|line| line.points.iter().copied()).filter(|value| !value.is_nan());
+    let values = readings(0).chain(plot.thresholds.iter().map(|threshold| threshold.value));
     let (least, most) = values.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), v| (low.min(v), high.max(v)));
     let (low, high, step) = axis(plot.fahrenheit, least, most);
+    let top_watts = power_top(readings(2).fold(0.0, f32::max));
     [
-        has(false).then_some(Lane { rect: upper, low, high, step }),
-        has(true).then_some(Lane { rect: lower, low: 0.0, high: 100.0, step: 50.0 }),
+        upper.map(|rect| Lane { rect, low, high, step }),
+        usage.map(|rect| Lane { rect, low: 0.0, high: 100.0, step: 50.0 }),
+        power.map(|rect| Lane { rect, low: 0.0, high: top_watts, step: top_watts / 2.0 }),
     ]
 }
 
 fn draw_line(painter: &Painter, lane: &Lane, line: &Line, color: Color32) {
     for run in lane.runs(&line.points) {
-        if line.measure == Measure::Usage {
+        if !line.measure.is_temperature() {
             let band = run.iter().map(|point| BandPoint::new(point.x, point.y..=lane.rect.bottom())).collect();
             painter.add(Shape::Band(BandShape::filled(band, color.gamma_multiply(0.12))));
         }
@@ -256,7 +308,7 @@ fn draw_line(painter: &Painter, lane: &Lane, line: &Line, color: Color32) {
 /// Dashed lines at the thresholds, drawn before the readings, which matter more. Returns their names and
 /// where these go: above the line or else below, as far left as that is clear of the readings.
 fn draw_thresholds(painter: &Painter, lane: &Lane, plot: &Plot) -> Vec<(Pos2, Arc<Galley>)> {
-    let readings = plot.lines.iter().filter(|line| line.measure != Measure::Usage).flat_map(|line| lane.runs(&line.points));
+    let readings = plot.lines.iter().filter(|line| line.measure.is_temperature()).flat_map(|line| lane.runs(&line.points));
     let readings: Vec<Rect> =
         readings.flat_map(|run| run.windows(2).map(|ends| Rect::from_two_pos(ends[0], ends[1])).collect::<Vec<_>>()).collect();
     let mut names: Vec<(Pos2, Arc<Galley>)> = Vec::new();
@@ -295,13 +347,13 @@ fn draw_outlined(painter: &Painter, place: Pos2, text: &Arc<Galley>) {
 }
 
 /// Names each row's line at its newest point, so the graph needs no key.
-fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 2], plot: &Plot) {
-    for (lane, usage) in [(&lanes[0], false), (&lanes[1], true)] {
+fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 3], plot: &Plot) {
+    for (number, lane) in lanes.iter().enumerate() {
         let Some(lane) = lane else { continue };
         let mut ends: Vec<(f32, &Line)> = Vec::new();
         // The hottest line stands for its row, then the average.
-        for measure in [Measure::Hot, Measure::Avg, Measure::Usage] {
-            for line in plot.lines.iter().filter(|line| line.measure == measure && (measure == Measure::Usage) == usage) {
+        for measure in [Measure::Hot, Measure::Avg, Measure::Usage, Measure::Power].into_iter().filter(|m| m.lane() == number) {
+            for line in plot.lines.iter().filter(|line| line.measure == measure) {
                 let Some(&last) = line.points.last().filter(|value| !value.is_nan()) else { continue };
                 if !ends.iter().any(|(_, named)| named.key == line.key) {
                     ends.push((lane.y(last), line));
@@ -342,11 +394,11 @@ fn spread(mut places: Vec<f32>, bottom: f32) -> Vec<f32> {
     places
 }
 
-fn hover(ui: &Ui, painter: &Painter, area: Rect, lanes: &[Option<Lane>; 2], pointer: Pos2, plot: &Plot) {
+fn hover(ui: &Ui, painter: &Painter, area: Rect, lanes: &[Option<Lane>; 3], pointer: Pos2, plot: &Plot) {
     let rect = painter.clip_rect();
     let fraction = ((pointer.x - area.left()) / area.width()).clamp(0.0, 1.0);
     // The readings under the pointer, one row for each thing on the graph.
-    let mut rows: Vec<(&Line, [String; 3])> = Vec::new();
+    let mut rows: Vec<(&Line, [String; 4])> = Vec::new();
     let mut x = pointer.x;
     let mut dots = Vec::new();
     for line in &plot.lines {
@@ -359,8 +411,7 @@ fn hover(ui: &Ui, painter: &Painter, area: Rect, lanes: &[Option<Lane>; 2], poin
             rows.push((line, Default::default()));
             rows.len() - 1
         });
-        let unit = if line.measure == Measure::Usage { "%" } else { "°" };
-        rows[row].1[line.measure as usize] = format!("{value:.0}{unit}");
+        rows[row].1[line.measure as usize] = line.measure.format(value);
     }
     painter.vline(x, area.y_range(), Stroke::new(1.0, EDGE));
     for (dot, color) in dots {
@@ -427,6 +478,15 @@ mod tests {
         assert_eq!(axis(false, 18.0, 60.0), (0.0, 100.0, 20.0));
         assert_eq!(axis(true, 90.0, 210.0), (60.0, 220.0, 40.0));
         assert_eq!(axis(true, 90.0, 225.0), (60.0, 260.0, 40.0));
+    }
+
+    #[test]
+    fn the_power_axis_ends_at_a_round_figure() {
+        assert_eq!(
+            [0.0, 9.0, 88.0, 100.0, 330.0, 1600.0, 2400.0].map(power_top),
+            [10.0, 10.0, 100.0, 100.0, 400.0, 2000.0, 3000.0]
+        );
+        assert_eq!([0.0, 25.0, 400.0, 1500.0].map(watts), ["0 W", "25 W", "400 W", "1.5 kW"]);
     }
 
     #[test]

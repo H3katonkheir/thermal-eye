@@ -1,18 +1,26 @@
 //! Turns the helper's flat sensor list into the components shown in the widget.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::day::Moment;
 use crate::driver::PawnIo;
+use crate::energy::Energy;
 use crate::history::{History, SeriesId, Stats};
 use crate::logfile;
+use crate::record::{Column, Recorder};
 use crate::topology::Topology;
 
 /// Temperatures outside this range are disconnected inputs or failed reads
 /// (without driver access the CPU reports a literal 0, also for its clocks and power).
 const PLAUSIBLE_TEMP: std::ops::RangeInclusive<f32> = 1.0..=150.0;
+/// In watts, for one part. Power is worked out from counters, which can jump after sleep,
+/// and a single wild reading would stay in the day's energy.
+const PLAUSIBLE_POWER: std::ops::RangeInclusive<f32> = 0.0..=1500.0;
+/// The key of the power row, next to those of the components.
+pub const POWER: &str = "power";
 /// What the library adds to a core's name for how far it is below its limit.
 const DISTANCE: &str = " Distance to TjMax";
 /// Where RAM starts to need attention. Modules leave their own warning at the 55° that
@@ -22,6 +30,9 @@ const RAM_WARNING: f32 = 65.0;
 const COOLED_BY: f32 = 3.0;
 /// Readings come every second. A pause of more seconds than this shows in the history.
 const MISSED: u64 = 5;
+/// Samples without the CPU's power before its graphics count by themselves. The first
+/// reading is always blank, because the library needs two to tell the power.
+const CPU_SILENT: u32 = 10;
 /// Samples without a CPU temperature before something must be wrong.
 const BLANK: u32 = 30;
 
@@ -189,6 +200,9 @@ pub enum Kind {
 #[derive(Clone, Debug)]
 pub struct Component {
     pub key: String,
+    /// What its energy is kept under. Graphics cards go by name, because `key` counts
+    /// them, and taking one out would give its energy to the next.
+    pub meter: String,
     pub kind: Kind,
     pub title: String,
     pub subtitle: String,
@@ -199,6 +213,8 @@ pub struct Component {
     /// Mean of the component's sensors at each sample.
     pub avg: SeriesId,
     pub usage: Option<SeriesId>,
+    /// What all of it draws, in watts.
+    pub power: Option<SeriesId>,
     /// The sensors behind those temperatures.
     pub probes: Vec<Probe>,
     pub rows: Vec<Row>,
@@ -220,10 +236,10 @@ impl Component {
     /// Everything in it that can go on the graph by itself.
     pub fn parts(&self) -> impl Iterator<Item = Part<'_>> {
         fn of_row(row: &Row) -> Part<'_> {
-            Part { key: &row.key, label: &row.label, temp: row.temp, usage: row.usage }
+            Part { key: &row.key, label: &row.label, temp: row.temp, usage: row.usage, power: None }
         }
         fn of_core(core: &Core) -> Part<'_> {
-            Part { key: &core.key, label: &core.label, temp: core.temp, usage: Some(core.usage) }
+            Part { key: &core.key, label: &core.label, temp: core.temp, usage: Some(core.usage), power: core.power }
         }
         let dies = self.dies.iter().flat_map(|die| std::iter::once(of_row(&die.row)).chain(die.cores.iter().map(of_core)));
         self.rows.iter().map(of_row).chain(dies)
@@ -236,6 +252,38 @@ pub struct Part<'a> {
     pub label: &'a str,
     pub temp: Option<SeriesId>,
     pub usage: Option<SeriesId>,
+    pub power: Option<SeriesId>,
+}
+
+/// What the PC draws, as far as its parts say.
+#[derive(Clone, Debug)]
+pub struct Power {
+    /// The parts together.
+    pub total: SeriesId,
+    /// What they used in each sample together, in joules, and the seconds that it took.
+    pub energy: SeriesId,
+    clock: SeriesId,
+    pub parts: Vec<PowerPart>,
+    /// The processor, whose figure covers the graphics inside it.
+    cpu: Option<SeriesId>,
+    /// Samples in a row without that figure.
+    cpu_silent: u32,
+}
+
+/// A component that says what it draws.
+#[derive(Clone, Debug)]
+pub struct PowerPart {
+    /// As in its component.
+    pub meter: String,
+    pub kind: Kind,
+    pub title: String,
+    /// Watts that count in the total.
+    pub series: SeriesId,
+    /// Joules in each sample.
+    pub energy: SeriesId,
+    /// The sensor of graphics inside the processor. It only counts while the processor
+    /// says nothing, or it would count twice.
+    inside: Option<SeriesId>,
 }
 
 /// Progress of the updater. Versions are the release being offered.
@@ -291,7 +339,8 @@ impl Derived {
 
 struct Binding {
     series: SeriesId,
-    is_temperature: bool,
+    /// Readings outside this are thrown away.
+    plausible: Option<std::ops::RangeInclusive<f32>>,
 }
 
 /// Works out a limit that the hardware reports through sensors of its own, given
@@ -311,7 +360,11 @@ pub struct Monitor {
     pub launch: &'static str,
     pub hardware: Vec<RawHardware>,
     pub components: Vec<Component>,
+    /// Absent if no part says what it draws.
+    pub power: Option<Power>,
+    pub energy: Energy,
     pub history: History,
+    pub recorder: Recorder,
     pub topology: Topology,
     bindings: Vec<Binding>,
     /// When the last readings came in.
@@ -339,7 +392,10 @@ impl Monitor {
             launch: "not started",
             hardware: Vec::new(),
             components: Vec::new(),
+            power: None,
+            energy: Energy::default(),
             history: History::default(),
+            recorder: Recorder::default(),
             topology,
             bindings: Vec::new(),
             last_values: None,
@@ -354,6 +410,11 @@ impl Monitor {
 
     /// Applies one line of the helper's stream.
     pub fn ingest(&mut self, line: &[u8]) {
+        self.ingest_at(line, Instant::now(), Moment::now());
+    }
+
+    /// The same, as if it came in at another time.
+    pub fn ingest_at(&mut self, line: &[u8], now: Instant, moment: Moment) {
         match serde_json::from_slice(line) {
             Ok(Message::Schema { admin, hardware, sensors }) => {
                 self.elevated = admin;
@@ -370,7 +431,7 @@ impl Monitor {
                 if matches!(self.link, Link::Starting) {
                     self.link = Link::Connected { elevated: self.elevated };
                 }
-                self.apply_values(&v, Instant::now());
+                self.apply_values(&v, now, moment);
             }
             Ok(Message::Log { message }) => logfile::write(format!("Helper: {message}")),
             Err(e) => logfile::write(format!("Unreadable message from the helper: {e}")),
@@ -387,13 +448,17 @@ impl Monitor {
             components: Vec::new(),
             limits: HashMap::new(),
             reported: Vec::new(),
+            integrated: Vec::new(),
         };
         builder.cpu();
         builder.gpus();
         builder.memory();
         builder.storage();
         builder.system();
+        self.power = builder.power();
+        let columns = builder.columns();
         let Builder { derived, components, limits, reported, .. } = builder;
+        self.recorder.follow(columns);
         (self.components, self.derived, self.limits, self.reported) = (components, derived, limits, reported);
         self.hardware = hardware
             .iter()
@@ -417,7 +482,11 @@ impl Monitor {
             .iter()
             .map(|sensor| Binding {
                 series: self.history.id(&sensor.id),
-                is_temperature: sensor.kind == "Temperature",
+                plausible: match sensor.kind.as_str() {
+                    "Temperature" => Some(PLAUSIBLE_TEMP),
+                    "Power" => Some(PLAUSIBLE_POWER),
+                    _ => None,
+                },
             })
             .collect();
         let cpus: Vec<&str> = hardware.iter().filter(|item| item.kind == "Cpu").map(|item| item.id.as_str()).collect();
@@ -431,16 +500,17 @@ impl Monitor {
         self.cpu_blank = 0;
     }
 
-    fn apply_values(&mut self, values: &[Option<f32>], now: Instant) {
+    fn apply_values(&mut self, values: &[Option<f32>], now: Instant, moment: Moment) {
         // The PC slept, or the helper was gone. The time counts, or the last five minutes
         // would go back to before that.
-        let missed = self.last_values.replace(now).map_or(0, |last| (now - last).as_secs());
+        let passed = self.last_values.replace(now).map_or(Duration::ZERO, |last| now - last);
+        let missed = passed.as_secs();
         if missed > MISSED {
             self.history.skip(missed as usize - 1);
         }
         for (binding, value) in self.bindings.iter().zip(values) {
             let Some(value) = value else { continue };
-            if !binding.is_temperature || PLAUSIBLE_TEMP.contains(value) {
+            if binding.plausible.as_ref().is_none_or(|plausible| plausible.contains(value)) {
                 self.history.set(binding.series, *value);
             }
         }
@@ -452,6 +522,14 @@ impl Monitor {
         }
         let is_blank = |sensor: &SeriesId| self.history.pending(*sensor).is_nan();
         self.cpu_blank = if self.cpu_temperatures.iter().all(is_blank) { self.cpu_blank + 1 } else { 0 };
+        if let Some(Power { parts, cpu: Some(cpu), cpu_silent, .. }) = &mut self.power {
+            *cpu_silent = if self.history.pending(*cpu).is_nan() { *cpu_silent + 1 } else { 0 };
+            for part in parts.iter().filter(|_| *cpu_silent >= CPU_SILENT) {
+                if let Some(sensor) = part.inside {
+                    self.history.set(part.series, self.history.pending(sensor));
+                }
+            }
+        }
         for rule in &self.derived {
             self.history.set(rule.out, rule.compute(&self.history));
         }
@@ -461,6 +539,20 @@ impl Monitor {
                 self.limits.extend(sensors.iter().map(|&sensor| (sensor, limit)));
             }
         }
+        // Nobody knows what the parts drew while nothing came in.
+        let seconds = if missed > MISSED { 1.0 } else { passed.as_secs_f64() };
+        if let Some(power) = &self.power {
+            for part in &power.parts {
+                let joules = f64::from(self.history.pending(part.series)) * seconds;
+                if joules > 0.0 {
+                    self.energy.add(moment.day, &part.meter, joules / 3600.0);
+                }
+                self.history.set(part.energy, joules as f32);
+            }
+            self.history.set(power.energy, self.history.pending(power.total) * seconds as f32);
+            self.history.set(power.clock, seconds as f32);
+        }
+        self.recorder.take(&self.history, moment);
         self.history.commit();
     }
 
@@ -476,6 +568,12 @@ impl Monitor {
     /// Everything is there to read the CPU's temperature, and still none comes.
     pub fn cpu_stays_blank(&self) -> bool {
         self.link == Link::Connected { elevated: true } && self.pawnio == PawnIo::Installed && self.cpu_blank >= BLANK
+    }
+
+    /// Watt-hours used in the last `seconds`, as far as the readings go, by a series of joules.
+    pub fn used(&self, energy: SeriesId, seconds: u32) -> f64 {
+        let Some(power) = &self.power else { return 0.0 };
+        self.history.series(energy).sum(self.history.series(power.clock), seconds) / 3600.0
     }
 
     /// Without `now` while nothing comes in: an old reading looks just like a live one.
@@ -531,6 +629,8 @@ struct Builder<'a> {
     components: Vec<Component>,
     limits: HashMap<SeriesId, Limit>,
     reported: Vec<(Vec<SeriesId>, ReadLimit)>,
+    /// Keys of the graphics that are part of the processor.
+    integrated: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -646,14 +746,15 @@ impl<'a> Builder<'a> {
         let shown: Vec<SeriesId> = dies.iter().filter_map(|die| die.row.temp).chain(cores).collect();
         rows.retain(|row| !row.temp.is_some_and(|temp| shown.contains(&temp)));
         let usage = self.find(hw, "Load", "CPU Total");
+        // "Package" is AMD; Intel names the same figure "CPU Package".
+        let power = self.find(hw, "Power", "Package").or_else(|| self.find(hw, "Power", "CPU Package"));
         let extras = [
-            // "Package" is AMD; Intel names the same figure "CPU Package".
-            self.reading(hw, "Power", "Package", "Package", Unit::Watts)
-                .or_else(|| self.reading(hw, "Power", "CPU Package", "Package", Unit::Watts)),
+            power.map(|series| Extra::Reading { label: "Package".into(), series, unit: Unit::Watts }),
             self.reading(hw, "Clock", "Cores (Average Effective)", "Avg clock", Unit::Megahertz),
         ];
         self.components.push(Component {
             key: "cpu".into(),
+            meter: "cpu".into(),
             kind: Kind::Cpu,
             title: "CPU".into(),
             subtitle: short_cpu_name(&hw.name),
@@ -661,6 +762,7 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage,
+            power,
             probes,
             rows,
             dies,
@@ -808,8 +910,13 @@ impl<'a> Builder<'a> {
             let usage = self.find(hw, "Load", "GPU Core").or_else(|| self.find(hw, "Load", "D3D 3D"));
 
             let mut extras = Vec::new();
-            if let Some(power) = sensors.iter().find(|s| s.kind == "Power") {
-                extras.extend(self.reading(hw, "Power", &power.name, "Power", Unit::Watts));
+            // Of the whole card, if that is among them: others are for the chip or the plug.
+            let powers = || sensors.iter().filter(|s| s.kind == "Power");
+            let whole = ["GPU Total", "GPU Package"].iter().find_map(|name| powers().find(|s| s.name == *name));
+            let power = whole.or_else(|| powers().next()).map(|s| self.history.id(&s.id));
+            extras.extend(power.map(|series| Extra::Reading { label: "Power".into(), series, unit: Unit::Watts }));
+            if hw.id.starts_with("/gpu-intel-integrated") || (hw.kind == "GpuAmd" && is_inside_cpu(&hw.name)) {
+                self.integrated.push(key.clone());
             }
             extras.extend(self.reading(hw, "Clock", "GPU Core", "Clock", Unit::Megahertz));
             if let (Some(used), Some(total)) = (
@@ -825,8 +932,10 @@ impl<'a> Builder<'a> {
                 extras.push(Extra::Reading { label: "Fan".into(), series, unit: Unit::Rpm });
             }
 
+            let same = gpus[..index].iter().filter(|other| other.name == hw.name).count();
             self.components.push(Component {
                 key,
+                meter: if same > 0 { format!("{} ({})", hw.name, same + 1) } else { hw.name.clone() },
                 kind: Kind::Gpu,
                 title: if gpus.len() > 1 { format!("GPU {}", index + 1) } else { "GPU".into() },
                 subtitle: hw.name.replace("AMD Radeon ", "").replace("NVIDIA GeForce ", ""),
@@ -834,6 +943,7 @@ impl<'a> Builder<'a> {
                 low,
                 avg,
                 usage,
+                power,
                 probes,
                 rows,
                 dies: Vec::new(),
@@ -880,6 +990,7 @@ impl<'a> Builder<'a> {
         };
         self.components.push(Component {
             key: "ram".into(),
+            meter: "ram".into(),
             kind: Kind::Memory,
             title: "RAM".into(),
             subtitle,
@@ -887,6 +998,7 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage,
+            power: None,
             probes,
             rows,
             dies: Vec::new(),
@@ -949,6 +1061,7 @@ impl<'a> Builder<'a> {
         let usage = (!activity.is_empty()).then(|| self.derive("storage/usage", Rule::Max(activity)));
         self.components.push(Component {
             key: "storage".into(),
+            meter: "storage".into(),
             kind: Kind::Storage,
             title: "Storage".into(),
             subtitle: format!("{} drive{}", drives.len(), if drives.len() == 1 { "" } else { "s" }),
@@ -956,11 +1069,69 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage,
+            power: None,
             probes,
             rows,
             dies: Vec::new(),
             extras: Vec::new(),
         });
+    }
+
+    /// What the parts draw together. Graphics inside the processor are in its own figure.
+    fn power(&mut self) -> Option<Power> {
+        let cpu = self.components.iter().find(|c| c.kind == Kind::Cpu).and_then(|c| c.power);
+        let history = &mut *self.history;
+        let mut parts = Vec::new();
+        for component in &self.components {
+            let Some(sensor) = component.power else { continue };
+            let meter = &component.meter;
+            let inside = (cpu.is_some() && self.integrated.contains(&component.key)).then_some(sensor);
+            parts.push(PowerPart {
+                meter: meter.clone(),
+                kind: component.kind,
+                title: component.title.clone(),
+                series: if inside.is_some() { history.id(&format!("{meter}/power")) } else { sensor },
+                energy: history.id(&format!("{meter}/energy")),
+                inside,
+            });
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let [energy, clock] = ["power/energy", "power/clock"].map(|key| history.id(key));
+        let total = self.derive("power/total", Rule::Sum(parts.iter().map(|part| part.series).collect()));
+        Some(Power { total, energy, clock, parts, cpu, cpu_silent: 0 })
+    }
+
+    /// What goes on record: every temperature but those of single cores, and what each
+    /// component does as a whole.
+    fn columns(&self) -> Vec<Column> {
+        let mut columns = Vec::new();
+        for component in &self.components {
+            let title = &component.title;
+            let mut add = |name: String, unit, series, peak, decimals| columns.push(Column { name, unit, series, peak, decimals });
+            for row in component.rows.iter().chain(component.dies.iter().map(|die| &die.row)) {
+                if let Some(temp) = row.temp {
+                    add(format!("{title} {}", row.label.replace(" · ", " ")), "C", temp, true, 1);
+                }
+            }
+            if let Some(usage) = component.usage {
+                add(title.clone(), "%", usage, true, 0);
+            }
+            if let Some(power) = component.power {
+                add(title.clone(), "W", power, true, 1);
+            }
+            for extra in &component.extras {
+                match extra {
+                    Extra::Reading { label, series, unit: Unit::Rpm } => add(format!("{title} {label}"), "RPM", *series, false, 0),
+                    Extra::Reading { label, series, unit: Unit::Megahertz } => {
+                        add(format!("{title} {label}"), "MHz", *series, false, 0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        columns
     }
 
     /// Motherboard sensors. All are listed, but only those on the board itself count.
@@ -1000,6 +1171,7 @@ impl<'a> Builder<'a> {
         self.judge(&counted, Limit::typical(70.0, 90.0));
         self.components.push(Component {
             key: "system".into(),
+            meter: "system".into(),
             kind: Kind::System,
             title: "System".into(),
             subtitle: board.replace("Gigabyte ", ""),
@@ -1007,12 +1179,22 @@ impl<'a> Builder<'a> {
             low,
             avg,
             usage: None,
+            power: None,
             probes: counted,
             rows,
             dies: Vec::new(),
             extras,
         });
     }
+}
+
+/// Whether AMD graphics are part of the processor. Those are called "Radeon(TM) Graphics",
+/// "Radeon 780M Graphics" or "Radeon(TM) RX Vega 11 Graphics". Some cards end that way too,
+/// such as "Radeon (TM) RX 480 Graphics", but have a number after RX or WX.
+fn is_inside_cpu(name: &str) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let is_card = words.windows(2).any(|pair| ["RX", "WX"].contains(&pair[0]) && pair[1].starts_with(|c: char| c.is_ascii_digit()));
+    name.ends_with("Graphics") && !is_card
 }
 
 fn probe(row: &Row) -> Option<Probe> {

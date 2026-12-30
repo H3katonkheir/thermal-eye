@@ -24,19 +24,21 @@ struct Bucket {
     low: f32,
     high: f32,
     avg: f32,
+    /// Samples behind the average.
+    count: u32,
 }
 
 /// Running low, high and mean over the samples seen so far, ignoring gaps.
 #[derive(Clone, Copy, Default)]
-struct Accumulator {
-    low: Option<f32>,
-    high: Option<f32>,
+pub struct Accumulator {
+    pub low: Option<f32>,
+    pub high: Option<f32>,
     sum: f64,
     count: u32,
 }
 
 impl Accumulator {
-    fn add(&mut self, low: f32, high: f32, avg: f32) {
+    pub fn add(&mut self, low: f32, high: f32, avg: f32) {
         if avg.is_nan() {
             return;
         }
@@ -46,7 +48,7 @@ impl Accumulator {
         self.count += 1;
     }
 
-    fn avg(&self) -> Option<f32> {
+    pub fn avg(&self) -> Option<f32> {
         (self.count > 0).then(|| (self.sum / self.count as f64) as f32)
     }
 }
@@ -87,6 +89,7 @@ impl Series {
                 low: self.open_bucket.low.unwrap_or(f32::NAN),
                 high: self.open_bucket.high.unwrap_or(f32::NAN),
                 avg: self.open_bucket.avg().unwrap_or(f32::NAN),
+                count: self.open_bucket.count,
             });
             self.open_bucket = Accumulator::default();
             self.open_samples = 0;
@@ -132,6 +135,35 @@ impl Series {
             }
         }
         Stats { now: self.latest(), low: total.low, high: total.high, avg: total.avg() }
+    }
+
+    /// Adds up the samples of the last `seconds`, by the time that `clock` says each of
+    /// them stands for: with slow readings, fewer of them make up the same time.
+    pub fn sum(&self, clock: &Series, seconds: u32) -> f64 {
+        // A gap is a second long.
+        let mut samples = self.fine.iter().rev().zip(clock.fine.iter().rev()).map(|(&sample, &time)| {
+            let time = if time.is_nan() { 1.0 } else { time };
+            (if sample.is_nan() { 0.0 } else { f64::from(sample) }, f64::from(time))
+        });
+        let full = |bucket: &Bucket| if bucket.count == 0 { 0.0 } else { f64::from(bucket.avg) * f64::from(bucket.count) };
+        let buckets = self.coarse.iter().rev().zip(clock.coarse.iter().rev());
+        let buckets = buckets.map(|(bucket, time)| (full(bucket), full(time) + f64::from(COARSE_SECONDS - time.count)));
+        let open = (self.open_bucket.sum, clock.open_bucket.sum + f64::from(clock.open_samples - clock.open_bucket.count));
+
+        let mut left = f64::from(seconds);
+        let mut total = 0.0;
+        let mut take = |(sum, time): (f64, f64)| {
+            // Only as much of the oldest as still belongs to the span.
+            total += if time > left { sum * left / time } else { sum };
+            left -= time;
+            left > 0.0
+        };
+        if seconds as usize <= FINE_SAMPLES {
+            _ = samples.all(&mut take);
+        } else {
+            _ = std::iter::once(open).chain(buckets).all(&mut take);
+        }
+        total
     }
 
     /// Evenly spaced values across the window, oldest first, `NaN` where there is
@@ -300,6 +332,45 @@ mod tests {
         assert!((stats.avg.unwrap() - 40.0).abs() < 0.1);
         assert_eq!(series.stats(3600).high, Some(40.0));
         assert_eq!(series.stats(3600).low, Some(40.0));
+    }
+
+    #[test]
+    fn sums_leave_out_the_gaps_in_every_window() {
+        let (mut series, mut clock) = (Series::default(), Series::default());
+        for i in 0..7200 {
+            series.push(if i % 2 == 0 { 100.0 } else { f32::NAN });
+            clock.push(if i % 3 == 0 { 1.0 } else { f32::NAN });
+        }
+        series.push(30.0);
+        clock.push(1.0);
+        assert_eq!(series.sum(&clock, 3), 130.0);
+        assert_eq!(series.sum(&clock, 3600), 1799.0 * 100.0 + 30.0);
+        assert_eq!(series.sum(&clock, 6 * 3600), 3600.0 * 100.0 + 30.0);
+    }
+
+    #[test]
+    fn sums_go_back_as_far_as_the_clock_says() {
+        let (mut series, mut clock) = (Series::default(), Series::default());
+        // Ten hours, with a reading every two seconds.
+        for _ in 0..5 * 3600 {
+            series.push(200.0);
+            clock.push(2.0);
+        }
+        for seconds in [300, 3600, 6 * 3600] {
+            assert_eq!(series.sum(&clock, seconds), 100.0 * f64::from(seconds), "{seconds}");
+        }
+        // Nor further, however much of a minute has gone by since the last full one.
+        for idle in [1, 59, 60, 61] {
+            (0..6 * 3600 + idle).for_each(|_| {
+                series.push(0.0);
+                clock.push(1.0);
+            });
+            assert_eq!(series.sum(&clock, 6 * 3600), 0.0, "{idle}");
+            (0..60 - idle % 60).for_each(|_| {
+                series.push(200.0);
+                clock.push(1.0);
+            });
+        }
     }
 
     #[test]

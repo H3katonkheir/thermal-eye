@@ -25,6 +25,8 @@
 - **History graph:** click the circle at the end of a row to put it on the graph, from
   whole components down to a single core or sensor, over anything from the last minute to
   the last 24 hours. Point at the graph to read out any moment.
+- **Power use:** what your CPU and graphics card draw right now, and how much energy they
+  used today and on each of the last 30 days.
 - **Every core:** open the CPU row to see how busy each core is, with its clock, and its
   power or temperature, grouped by die.
 - **Compact view:** a small window that stays out of the way, and can stay on top.
@@ -39,6 +41,8 @@
 - **Warnings at a glance:** the bar in each row fills up as a part nears its limit. If it
   stays too warm, the row turns amber or red and names the sensor, its temperature and its
   limit.
+- **A record for later:** a line a minute with what every part did, in files that open in
+  any spreadsheet.
 - **Updates itself:** one click to install a new version.
 
 <p align="center">
@@ -82,8 +86,9 @@ asking for an administrator's password. To do without, cancel it and close the m
 > Setup installs 2.2.0, which should be new enough, but that is up to FACEIT and can change.
 > To be safe, untick PawnIO in Setup.
 
-To remove Thermal Eye, use **Installed apps** in Windows Settings. Your settings go with it.
-PawnIO stays behind in case other apps use it, and can be removed the same way.
+To remove Thermal Eye, use **Installed apps** in Windows Settings. Your settings and saved
+readings go with it. PawnIO stays behind in case other apps use it, and can be removed the
+same way.
 
 ### Checked on
 
@@ -114,8 +119,8 @@ the selected span. Hover over the bar for the figures.
 The span selector, from Live to 24h, controls Max, Min and the graph together. Live has
 no span, so Max and Min are left out. Avg always shows; the others can be turned on or off
 under **Columns** in Settings (Hot and Max are on at first), and the window narrows to
-match. History is kept in memory, so it starts again when the app closes. To start it
-again yourself, click the bin after the spans. **Undo** takes its place for ten seconds.
+match. The graph starts again when the app closes. To start it again yourself, click the
+bin after the spans. **Undo** takes its place for ten seconds.
 
 - **CPU temperature:** Hot and Max include Tctl, the value a Ryzen's fans follow. Avg uses
   only the die sensors, because Tctl can read well above them. Some older Ryzens add up to
@@ -136,6 +141,33 @@ again yourself, click the bin after the spans. **Undo** takes its place for ten 
 Everything also works from the keyboard: Tab moves between the controls, Space or Enter
 presses them, and Esc leaves Settings. Screen readers such as Narrator can read out every
 row.
+
+### Power and energy
+
+The **Power** row adds up the CPU and the graphics card, going by their own sensors. It is
+less than the whole PC uses: drives, fans, the motherboard, the screen and what the power
+supply loses have no sensor. The row names what it counts, so without the PawnIO driver it
+says **GPU only**. Graphics inside the CPU are part of the CPU's figure, and count by
+themselves only while the CPU gives none.
+
+Avg shows the watts right now, Max and Min those of the selected span, and the figure at
+the end is the energy used today. Open the row for each part, the last 7 and 30 days, and a
+bar for every day. That only counts while Thermal Eye is running. It carries on after a
+restart, and the bin leaves it alone. For watts on the graph, turn on **Power** above it.
+
+### Saved readings
+
+Thermal Eye writes a line a minute to a file for each day, with every temperature except
+those of single cores, and the usage, power, clocks and fan speeds of each part. A column
+is the average of that minute, and one that ends in `max` the highest. When the PC is off or
+asleep there are no lines, so the last one says when it stopped.
+
+Numbers and columns are written the way your region has them in Windows, which is how Excel
+expects them. A day takes up about half a megabyte, and files go after 90 days. To see
+them, click **Open folder** next to **Save readings** in Settings, or turn it off there.
+The folder is `%LOCALAPPDATA%\ThermalEye\history`. It also holds `energy.json`, the energy
+of each day for a year. That is kept with **Save readings** off too: to start it again,
+close Thermal Eye and delete the file.
 
 ### Where the limits come from
 
@@ -199,8 +231,8 @@ Turn off **Check for updates** in Settings and it connects to nothing. Setup get
 from GitHub as well, unless you untick it. Buttons such as **What's new** and **Get PawnIO**
 open a page in your browser, and only when you click them.
 
-Settings and the log stay on your PC. The details for a problem report only leave it if you
-paste them somewhere yourself.
+Settings, the log and saved readings stay on your PC. The details for a problem report
+only leave it if you paste them somewhere yourself.
 
 ## Code signing policy
 

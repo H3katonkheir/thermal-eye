@@ -15,11 +15,12 @@ pub struct Metrics {
     pub high: bool,
     pub avg: bool,
     pub usage: bool,
+    pub power: bool,
 }
 
 impl Default for Metrics {
     fn default() -> Self {
-        Self { high: true, avg: false, usage: true }
+        Self { high: true, avg: false, usage: true, power: false }
     }
 }
 
@@ -77,6 +78,8 @@ pub struct Config {
     pub start_minimized: bool,
     /// Look for new versions at launch and once a day.
     pub check_updates: bool,
+    /// Keep a line a minute with the readings on disk.
+    pub keep_readings: bool,
     /// Notices about the sensors that were closed for good.
     pub dismissed: Vec<String>,
     /// The version last run, so the first run after an update can say so.
@@ -110,6 +113,7 @@ impl Default for Config {
             tray_explained: false,
             start_minimized: false,
             check_updates: true,
+            keep_readings: true,
             dismissed: Vec::new(),
             seen_version: None,
             position: None,

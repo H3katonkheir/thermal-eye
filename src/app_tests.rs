@@ -8,6 +8,7 @@ use eframe::egui::{Event, Modifiers, PointerButton, RawInput, Shape, ViewportId}
 
 use super::table::{Item, extra_values, frequency};
 use super::*;
+use crate::day::Moment;
 use crate::topology::{L3Domain, Topology};
 
 const SCHEMA: &[u8] = include_bytes!("../tests/fixtures/schema.json");
@@ -16,6 +17,7 @@ const SCHEMA: &[u8] = include_bytes!("../tests/fixtures/schema.json");
 const WIDTH: f32 = 524.0;
 const COMPACT_WIDTH: f32 = 298.0;
 const LIVE: u32 = 1;
+const NO_LINES: config::Metrics = config::Metrics { high: false, avg: false, usage: false, power: false };
 /// Every temperature sensor of the CPU, as they read while the driver is blocked.
 const NO_CPU: [(&str, f32); 5] = [
     ("/amdcpu/0/temperature/2", 0.0),
@@ -414,7 +416,7 @@ fn bundled_images_decode_with_the_expected_shape() {
 #[test]
 fn tab_goes_through_every_control_and_each_has_a_name() {
     let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
-    (0..27).for_each(|_| widget.key(Key::Tab));
+    (0..30).for_each(|_| widget.key(Key::Tab));
     let bar = ["Graph", "Compact view", "Keep on top", "Settings", "Minimise", "Close"];
     let spans = ["Live", "1m", "5m", "15m", "1h", "6h", "24h", "Clear the history"];
     let rows = [
@@ -428,8 +430,10 @@ fn tab_goes_through_every_control_and_each_has_a_name() {
         "Storage on the graph",
         "System, average 45°, hottest 45°",
         "System on the graph",
+        "Power, CPU and GPU only, now 90 W, 0 Wh today",
+        "Power on the graph",
     ];
-    let graph = ["Avg", "Hot", "Usage"];
+    let graph = ["Avg", "Hot", "Usage", "Power"];
     let expected: Vec<&str> = [&bar[..], &spans, &rows, &graph].concat();
     assert_eq!(widget.focused, expected);
 }
@@ -967,18 +971,22 @@ fn the_kinds_of_line_can_be_turned_on_and_off() {
     let kinds = |widget: &Harness| widget.lines().into_iter().map(|(_, measure)| measure).collect::<Vec<_>>();
     assert_eq!(kinds(&widget), [Measure::Hot, Measure::Usage]);
     click(&mut widget, "Avg");
+    assert_eq!(kinds(&widget), [Measure::Avg, Measure::Hot, Measure::Usage]);
+    // The row, and then the button.
+    click(&mut widget, "Power");
     assert_eq!(kinds(&widget), Measure::ALL);
+    click(&mut widget, "Power");
     click(&mut widget, "Hot");
     click(&mut widget, "Usage");
     assert_eq!(kinds(&widget), [Measure::Avg]);
     click(&mut widget, "Avg");
-    assert!(widget.shows("Turn on Avg, Hot or Usage to see their lines."));
+    assert!(widget.shows("Turn on Avg, Hot, Usage or Power to see their lines."));
 }
 
 #[test]
 fn a_single_sensor_is_drawn_once_as_whichever_temperature_shows() {
     let kinds = |high: bool, avg: bool| {
-        let metrics = config::Metrics { high, avg, usage: false };
+        let metrics = config::Metrics { high, avg, ..NO_LINES };
         let widget = Harness::new(Config { metrics, ..Config::default() });
         let key = widget.monitor.lock().unwrap().components[1].rows[0].key.clone();
         let mut widget = widget;
@@ -1078,7 +1086,7 @@ fn hovering_the_graph_is_safe_with_any_number_of_lines() {
 #[test]
 fn long_names_stay_inside_the_graph() {
     const DRIVE: &str = "t:/nvme/3/temperature/0";
-    let metrics = config::Metrics { high: true, avg: true, usage: true };
+    let metrics = config::Metrics { high: true, avg: true, usage: true, power: true };
     let config = Config { graph_open: true, graphed: keys(&["cpu", DRIVE]), window_seconds: 60, metrics, ..Config::default() };
     let mut widget = Harness::new(config);
     widget.after(|monitor| {
@@ -1203,7 +1211,7 @@ fn components_that_do_not_fit_on_one_line_go_on_the_next() {
     widget.open_settings();
     let one_line = widget.height();
     widget.after(|monitor| {
-        for number in 2..=5 {
+        for number in 2..=9 {
             let mut gpu = monitor.components[1].clone();
             (gpu.key, gpu.title) = (format!("gpu{number}"), format!("GPU {number}"));
             monitor.components.insert(number, gpu);
@@ -1211,7 +1219,7 @@ fn components_that_do_not_fit_on_one_line_go_on_the_next() {
     });
     widget.frame(Vec::new());
     assert!(widget.height() > one_line);
-    assert_tidy(&widget, "nine components");
+    assert_tidy(&widget, "fourteen components");
     widget.click_text("System");
     assert_eq!(widget.app.config.hidden, ["system"]);
 }
@@ -1559,6 +1567,118 @@ fn release_notes_point_at_the_running_version() {
     assert!(update::release_notes_url().ends_with(&format!("/releases/tag/v{}", update::CURRENT_VERSION)));
 }
 
+// Power.
+
+/// Adds a day's energy for the processor and the graphics card.
+fn used(monitor: &mut Monitor, ago: i32, cpu: f64, gpu: f64) {
+    let day = Moment::now().day.before(ago);
+    monitor.energy.add(day, "cpu", cpu);
+    monitor.energy.add(day, "AMD Radeon RX 9070 XT", gpu);
+}
+
+#[test]
+fn the_power_row_adds_up_the_parts_and_says_which() {
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| used(monitor, 0, 400.0, 840.0));
+    for text in ["Power", "90 W", "1.24 kWh", "today", "CPU and GPU only"] {
+        assert!(widget.shows(text), "{text:?} is not among {:?}", widget.drawn);
+    }
+    widget.hover(widget.find("CPU and GPU only").center());
+    assert!(widget.shows_part("What the CPU and GPU draw,"));
+
+    // Without the driver the processor says nothing, and then it must not seem counted.
+    let mut limited = Harness::new(Config::default());
+    limited.after(|monitor| {
+        let mut fresh = Monitor::new(Topology::default());
+        fresh.ingest(SCHEMA);
+        let ids = (0..17).map(|n| format!("/amdcpu/0/power/{n}")).collect::<Vec<_>>();
+        let blank: Vec<(&str, f32)> = ids.iter().map(|id| (id.as_str(), 0.0)).collect();
+        fresh.ingest(&sample_with(45.0, &blank));
+        *monitor = fresh;
+    });
+    assert!(limited.shows("GPU only"));
+    limited.hover(limited.find("GPU only").center());
+    assert!(limited.shows_part("What the GPU draws,"));
+}
+
+#[test]
+fn there_is_no_power_row_without_a_part_that_says_what_it_draws() {
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    widget.after(|monitor| monitor.power = None);
+    assert!(!widget.shows("Power"), "neither the row nor the button for its lines");
+}
+
+#[test]
+fn an_opened_power_row_shows_each_part_and_the_days() {
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| used(monitor, 0, 400.0, 840.0));
+    widget.click_text("Power");
+    for text in ["Now", "Avg 5m", "Max 5m", "Used 5m", "Together", "Today", "7 days", "30 days"] {
+        assert!(widget.shows(text), "{text:?} is not among {:?}", widget.drawn);
+    }
+    assert!(!widget.shows("2 kWh"), "one day makes no chart");
+
+    widget.after(|monitor| {
+        used(monitor, 1, 500.0, 0.0);
+        used(monitor, 8, 1000.0, 0.0);
+    });
+    widget.frame(Vec::new());
+    assert!(widget.shows("1.74 kWh") && widget.shows("2.74 kWh") && widget.shows("2 kWh"));
+    let end = widget.all("today").last().copied().unwrap();
+    widget.hover(pos2(end.right() - 6.0, end.top() - 12.0));
+    assert!(widget.shows_part("CPU 400 Wh\nGPU 840 Wh\nTogether 1.24 kWh"), "{:?}", widget.drawn);
+
+    // A card that was taken out still counts, in the bars like in the totals.
+    let day = Moment::now().day;
+    widget.after(|monitor| monitor.energy.add(day, "AMD Radeon RX 580", 60.0));
+    widget.frame(Vec::new());
+    assert!(widget.shows_part("GPU 840 Wh\nNo longer in the PC 60 Wh\nTogether 1.30 kWh"), "{:?}", widget.drawn);
+
+    let live = Harness::new(Config { window_seconds: LIVE, expanded: keys(&[POWER]), ..Config::default() });
+    assert!(live.shows("Now") && !live.shows_part("Used"));
+}
+
+#[test]
+fn power_can_be_hidden_like_any_component() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    widget.click_text("Power");
+    assert_eq!(widget.app.config.hidden, [POWER]);
+    widget.click_text("Done");
+    assert!(!widget.shows("Power"));
+}
+
+#[test]
+fn the_dot_of_the_power_row_brings_its_line_along() {
+    let mut widget = Harness::new(Config { graph_open: true, graph_tip_dismissed: true, ..Config::default() });
+    let height = widget.height();
+    widget.click(widget.dot("Power"));
+    let power: Vec<String> =
+        widget.lines().into_iter().filter(|(_, kind)| *kind == Measure::Power).map(|(name, _)| name).collect();
+    assert_eq!(power, ["CPU", "GPU", "Together"]);
+    assert_eq!(widget.height(), height + graph::EXTRA_LANE_H);
+    assert!(widget.shows("100 W") && widget.shows("0 W"));
+
+    widget.after(|monitor| (0..60).for_each(|_| monitor.ingest(&sample(45.0))));
+    let plot = widget.height() - BOTTOM_PAD - 60.0;
+    widget.hover(pos2(300.0, plot));
+    assert!(widget.shows("90 W"), "pointing at the graph reads out watts as well");
+    widget.click(widget.dot("Power"));
+    assert!(!widget.lines().contains(&("Together".to_owned(), Measure::Power)));
+}
+
+#[test]
+fn saving_readings_can_be_turned_off_and_its_folder_opened() {
+    let mut widget = Harness::new(Config::default());
+    widget.open_settings();
+    widget.click_text("Open folder");
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::OpenReadings)));
+    assert!(widget.app.config.keep_readings, "the button is not the switch");
+    widget.click_text("Save readings");
+    assert!(!widget.app.config.keep_readings);
+    assert!(matches!(widget.inbox.try_recv(), Ok(Command::KeepReadings(false))));
+}
+
 // Every layout.
 
 /// Column choices worth laying out: all, the defaults, none, and the coolest only.
@@ -1605,15 +1725,21 @@ fn every_layout_fits_its_text() {
                         let mut widget = Harness::new(Config {
                             compact,
                             graph_open: !settings,
-                            graphed: keys(&["cpu", "gpu0", "ram", "storage", "system"]),
+                            graphed: keys(&["cpu", "gpu0", "ram", "storage", "system", POWER]),
                             columns: shown(hot, max, cool, min),
                             window_seconds,
-                            expanded: keys(&["cpu", "system"]),
+                            expanded: keys(&["cpu", "system", POWER]),
+                            metrics: config::Metrics { power: true, ..config::Metrics::default() },
                             seen_version: seen.map(str::to_owned),
                             ..Config::default()
                         });
                         widget.app.settings_open = settings;
-                        widget.after(set_up);
+                        widget.after(|m| {
+                            // Two weeks of use, at its widest.
+                            let today = Moment::now().day;
+                            (0..14).for_each(|ago| m.energy.add(today.before(ago), "cpu", 10_440.0));
+                            set_up(m);
+                        });
                         widget.frame(Vec::new());
                         let case =
                             format!("{screen}, columns {hot} {max} {cool} {min}, {window_seconds}s, {situation}, seen {seen:?}");

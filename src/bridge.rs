@@ -34,6 +34,7 @@ use crate::driver::{self, GraphicsDriver, PawnIo};
 use crate::launcher;
 use crate::logfile;
 use crate::model::{Link, Monitor};
+use crate::record;
 use crate::update;
 use crate::window;
 
@@ -71,6 +72,10 @@ pub enum Command {
     CheckForUpdate,
     InstallUpdate,
     SetAutomaticUpdates(bool),
+    /// Keep readings on disk from now on, or stop.
+    KeepReadings(bool),
+    /// Show the folder with those.
+    OpenReadings,
 }
 
 /// How far to go for administrator rights, which most temperatures need.
@@ -152,6 +157,12 @@ impl Shared {
             Command::CheckForUpdate => drop(self.updates.send(update::Request::Check)),
             Command::InstallUpdate => drop(self.updates.send(update::Request::Install)),
             Command::SetAutomaticUpdates(on) => drop(self.updates.send(update::Request::SetAutomatic(on))),
+            Command::KeepReadings(on) => self.update(|monitor| monitor.recorder.on = on),
+            Command::OpenReadings => {
+                if let Some(folder) = record::folder() {
+                    window::open(folder.as_os_str());
+                }
+            }
             Command::SetAutostart(enable) => {
                 if autostart::set(enable) {
                     self.update(|monitor| monitor.autostart = enable);
@@ -527,6 +538,7 @@ fn read_stream(
         for &byte in &chunk[..received as usize] {
             if byte == b'\n' {
                 shared.update(|monitor| monitor.ingest(&line));
+                record::store(&shared.monitor);
                 line.clear();
             } else {
                 line.push(byte);

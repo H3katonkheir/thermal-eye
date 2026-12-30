@@ -50,6 +50,11 @@ impl Form<'_> {
 
     /// A switch. The whole row works it. Returns true when it is clicked.
     fn switch(&mut self, label: &str, hint: &str, on: bool) -> bool {
+        self.switch_beside(label, hint, on, None).0
+    }
+
+    /// The same with a button before it. Returns which of the two is clicked.
+    fn switch_beside(&mut self, label: &str, hint: &str, on: bool, text: Option<&str>) -> (bool, bool) {
         let row = self.advance(ROW_H);
         let response = press(self.ui, row, self.ui.scope_id().with(("switch", label)), Role::Switch, label, Some(on));
         self.ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(hint));
@@ -57,10 +62,20 @@ impl Form<'_> {
             self.ui.painter().rect_filled(row, 0.0, HOVER);
         }
         let knob = Rect::from_min_max(pos2(self.right - 36.0, row.center().y - 9.0), pos2(self.right, row.center().y + 9.0));
-        self.words(row, label, hint, knob.left() - 10.0);
+        let mut end = knob.left() - 10.0;
         switch(self.ui, knob, on, response.hovered());
         focus_ring(self.ui, &response, row.shrink2(vec2(8.0, 1.0)), 5.0);
-        response.clicked()
+        let pressed = text.is_some_and(|text| {
+            let width = text_width(self.ui, text, &strong(SMALL)) + 24.0;
+            let place = Rect::from_min_max(
+                pos2(end - width, row.center().y - CONTROL_H / 2.0),
+                pos2(end, row.center().y + CONTROL_H / 2.0),
+            );
+            end = place.left() - 10.0;
+            button(self.ui, place, text)
+        });
+        self.words(row, label, hint, end);
+        (response.clicked(), pressed)
     }
 
     /// Buttons, or just the words while there is nothing to press. Returns the one clicked.
@@ -176,10 +191,14 @@ impl ThermalEye {
             }
         }
 
-        let shown = |component: &Component| !config::contains(&self.config.hidden, &component.key);
-        let chips: Vec<_> = monitor.components.iter().map(|c| (c.title.as_str(), shown(c), String::new())).collect();
+        let shown = |key: &str| !config::contains(&self.config.hidden, key);
+        let mut chips: Vec<_> = monitor.components.iter().map(|c| (c.title.as_str(), shown(&c.key), String::new())).collect();
+        if known_power(monitor).is_some() {
+            chips.push(("Power", shown(POWER), String::new()));
+        }
         if let Some(clicked) = form.chips("Components", "", &chips) {
-            config::toggle(&mut self.config.hidden, &monitor.components[clicked].key);
+            let key = monitor.components.get(clicked).map_or(POWER, |component| &component.key);
+            config::toggle(&mut self.config.hidden, key);
         }
 
         let columns = &mut self.config.columns;
@@ -241,6 +260,17 @@ impl ThermalEye {
             && let Some((_, command)) = action
         {
             let _ = self.commands.send(command);
+        }
+
+        let keep = self.config.keep_readings;
+        let hint = format!("A line a minute, for {} days", record::KEPT_DAYS);
+        let (switched, opened) = form.switch_beside("Save readings", &hint, keep, Some("Open folder"));
+        if switched {
+            self.config.keep_readings = !keep;
+            let _ = self.commands.send(Command::KeepReadings(!keep));
+        }
+        if opened {
+            let _ = self.commands.send(Command::OpenReadings);
         }
 
         let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_NOTE_TIME);

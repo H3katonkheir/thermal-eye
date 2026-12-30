@@ -1,4 +1,5 @@
 use super::*;
+use crate::day::Day;
 use crate::diagnostics::replay;
 use crate::topology::L3Domain;
 
@@ -222,7 +223,7 @@ fn time_without_readings_counts_as_time() {
     let start = Instant::now();
     let read = |monitor: &mut Monitor, seconds: u64, celsius: f32| {
         let values: Vec<_> = sensor_ids().iter().map(|_| Some(celsius)).collect();
-        monitor.apply_values(&values, start + std::time::Duration::from_secs(seconds));
+        monitor.apply_values(&values, start + std::time::Duration::from_secs(seconds), Moment::now());
     };
     // A minute of heat, eight hours of sleep, and cool again.
     (0..60).for_each(|second| read(&mut monitor, second, 90.0));
@@ -605,4 +606,192 @@ fn a_graphics_card_shows_its_fastest_fan() {
     let sensors = [("GPU Core", "Temperature", 55.0), ("GPU", "Fan", 900.0)].map(|(name, kind, value)| (name.into(), kind.into(), value));
     let monitor = one_pc("GpuNvidia", "/gpu-nvidia/0", "NVIDIA GeForce GTX 970", Topology::default(), &sensors);
     assert_eq!(fan(&monitor), Some(900.0));
+}
+
+const CPU_POWER: &str = "/amdcpu/0/power/0";
+const GPU_POWER: &str = "/gpu-amd/5/power/3";
+
+/// A second of readings at a time, at a moment of our choosing.
+fn read_at(monitor: &mut Monitor, now: Instant, moment: Moment, readings: &[(&str, f32)]) {
+    let value = |id: &String| readings.iter().find(|(sensor, _)| sensor == id).map(|(_, value)| *value);
+    let values: Vec<_> = sensor_ids().iter().map(value).collect();
+    monitor.apply_values(&values, now, moment);
+}
+
+#[test]
+fn power_adds_up_the_parts_that_report_it() {
+    let mut monitor = monitor();
+    let power = monitor.power.clone().unwrap();
+    assert_eq!(power.parts.iter().map(|part| part.title.as_str()).collect::<Vec<_>>(), ["CPU", "GPU"]);
+    sample(&mut monitor, &[(CPU_POWER, 80.0), (GPU_POWER, 200.0)]);
+    assert_eq!(monitor.latest(power.total), Some(280.0));
+    sample(&mut monitor, &[(GPU_POWER, 200.0)]);
+    assert_eq!(monitor.latest(power.total), Some(200.0));
+    // What a counter can make of the time asleep.
+    sample(&mut monitor, &[(CPU_POWER, 4.0e6), (GPU_POWER, -30.0)]);
+    assert_eq!(monitor.latest(power.total), None);
+}
+
+#[test]
+fn energy_goes_by_the_time_between_readings_and_leaves_out_pauses() {
+    let mut monitor = monitor();
+    let start = Instant::now();
+    let moment = Moment { day: Day::new(2026, 12, 30), minute: 0 };
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    // Every two seconds, as on a PC that is slow to read.
+    (0..=1800).for_each(|step| read_at(&mut monitor, at(2 * step), moment, &[(CPU_POWER, 100.0), (GPU_POWER, 50.0)]));
+    let used = |monitor: &Monitor| monitor.energy.on(moment.day);
+    assert!((used(&monitor) - 150.0).abs() < 0.1, "an hour at 150 W, not {}", used(&monitor));
+    assert!((monitor.energy.of(moment.day, "cpu") - 100.0).abs() < 0.1);
+    // Every span is as long as it says, although it has half as many readings.
+    let power = monitor.power.clone().unwrap();
+    for (seconds, expected) in [(300, 12.5), (900, 37.5), (3600, 150.0), (6 * 3600, 150.0)] {
+        let used = monitor.used(power.energy, seconds);
+        assert!((used - expected).abs() < 0.2, "{used} Wh in {seconds} s");
+        assert!((monitor.used(power.parts[0].energy, seconds) * 1.5 - expected).abs() < 0.2);
+    }
+
+    read_at(&mut monitor, at(8 * 3600), moment, &[(CPU_POWER, 100.0)]);
+    assert!(used(&monitor) < 150.2, "nobody knows about the night");
+    let tomorrow = Moment { day: Day::new(2026, 12, 31), ..moment };
+    read_at(&mut monitor, at(8 * 3600 + 1), tomorrow, &[(CPU_POWER, 3600.0 / 4.0)]);
+    assert!((used(&monitor) - 150.0).abs() < 0.2 && (monitor.energy.on(tomorrow.day) - 0.25).abs() < 0.01);
+}
+
+/// A processor and graphics cards, with the power sensors that each has.
+fn with_power(cpu: &str, cards: &[(&str, &str, &str, &[&str])]) -> Monitor {
+    let mut hardware = vec![serde_json::json!({ "id": "/cpu", "name": cpu, "type": "Cpu" })];
+    let mut sensors = vec![serde_json::json!({ "id": "/cpu/power/0", "hw": "/cpu", "name": "CPU Package", "kind": "Power" })];
+    for (id, name, kind, powers) in cards {
+        hardware.push(serde_json::json!({ "id": id, "name": name, "type": kind }));
+        sensors.push(serde_json::json!({ "id": format!("{id}/load/0"), "hw": id, "name": "GPU Core", "kind": "Load" }));
+        for (index, power) in powers.iter().enumerate() {
+            sensors.push(serde_json::json!({ "id": format!("{id}/power/{index}"), "hw": id, "name": power, "kind": "Power" }));
+        }
+    }
+    let mut monitor = Monitor::new(Topology::default());
+    monitor.ingest(serde_json::json!({ "t": "schema", "admin": true, "hardware": hardware, "sensors": sensors }).to_string().as_bytes());
+    monitor
+}
+
+/// Readings of a monitor from `with_power`, a second apart: the processor's watts, and
+/// those of one sensor for each card.
+fn seconds_of(monitor: &mut Monitor, seconds: u32, cpu: Option<f32>, cards: &[f32]) {
+    let moment = Moment { day: Day::new(2026, 12, 30), minute: 0 };
+    let values: Vec<_> = std::iter::once(cpu).chain(cards.iter().flat_map(|watts| [Some(50.0), Some(*watts)])).collect();
+    for _ in 0..seconds {
+        let now = monitor.last_values.unwrap_or_else(Instant::now) + Duration::from_secs(1);
+        monitor.apply_values(&values, now, moment);
+    }
+}
+
+#[test]
+fn graphics_inside_the_processor_do_not_count_twice() {
+    for (id, name, kind, power) in [
+        ("/gpu-intel-integrated/1", "Intel UHD Graphics 770", "GpuIntel", "GPU Power"),
+        ("/gpu-amd/0", "AMD Radeon(TM) Graphics", "GpuAmd", "GPU Core"),
+        ("/gpu-amd/0", "AMD Radeon 780M Graphics", "GpuAmd", "GPU Core"),
+    ] {
+        let card = ("/gpu-nvidia/0", "NVIDIA GeForce RTX 4070", "GpuNvidia", &["GPU Package"][..]);
+        let mut monitor = with_power("Some CPU", &[(id, name, kind, &[power]), card]);
+        // The first reading of a processor is blank.
+        seconds_of(&mut monitor, 1, Some(0.0), &[15.0, 200.0]);
+        seconds_of(&mut monitor, 60, Some(60.0), &[15.0, 200.0]);
+        let total = monitor.power.as_ref().unwrap().total;
+        assert_eq!(monitor.latest(total), Some(260.0), "{name}");
+        let day = Day::new(2026, 12, 30);
+        assert_eq!(monitor.energy.of(day, name), 0.0, "{name}");
+        assert!((monitor.energy.of(day, card.1) - 200.0 / 60.0).abs() < 0.01, "{name}");
+    }
+}
+
+#[test]
+fn cards_and_graphics_inside_the_processor_are_told_apart_by_name() {
+    for name in ["AMD Radeon(TM) Graphics", "AMD Radeon 780M Graphics", "AMD Radeon(TM) RX Vega 11 Graphics", "AMD Radeon(TM) Vega 8 Graphics"] {
+        assert!(is_inside_cpu(name), "{name}");
+    }
+    for name in [
+        "Radeon (TM) RX 480 Graphics", "Radeon(TM) RX 460 Graphics", "Radeon (TM) Pro WX 7100 Graphics", "Radeon RX 580 Series",
+        "AMD Radeon RX 9070 XT", "Radeon RX Vega",
+    ] {
+        assert!(!is_inside_cpu(name), "{name}");
+    }
+}
+
+#[test]
+fn graphics_inside_the_processor_count_while_it_says_nothing() {
+    let graphics: &[_] = &[("/gpu-amd/0", "AMD Radeon 780M Graphics", "GpuAmd", &["GPU Core"][..])];
+    let mut monitor = with_power("Some CPU", graphics);
+    let day = Day::new(2026, 12, 30);
+    seconds_of(&mut monitor, 3600 + CPU_SILENT, Some(0.0), &[15.0]);
+    let total = monitor.power.as_ref().unwrap().total;
+    assert_eq!(monitor.latest(total), Some(15.0));
+    let used = monitor.energy.of(day, "AMD Radeon 780M Graphics");
+    assert!((used - 15.0).abs() < 0.01, "{used}");
+
+    // The driver came along.
+    seconds_of(&mut monitor, 1, Some(60.0), &[15.0]);
+    assert_eq!(monitor.latest(total), Some(60.0));
+    assert_eq!(monitor.energy.of(day, "AMD Radeon 780M Graphics"), used);
+
+    // A processor without such a sensor is not waited for.
+    let schema = r#"{"t":"schema","admin":false,"hardware":[{"id":"/gpu-amd/0","name":"AMD Radeon 780M Graphics","type":"GpuAmd"}],
+        "sensors":[{"id":"/gpu-amd/0/load/0","hw":"/gpu-amd/0","name":"GPU Core","kind":"Load"},
+        {"id":"/gpu-amd/0/power/0","hw":"/gpu-amd/0","name":"GPU Core","kind":"Power"}]}"#;
+    let mut monitor = Monitor::new(Topology::default());
+    monitor.ingest(schema.as_bytes());
+    monitor.apply_values(&[Some(50.0), Some(15.0)], Instant::now(), Moment { day, minute: 0 });
+    assert_eq!(monitor.latest(monitor.power.as_ref().unwrap().total), Some(15.0));
+}
+
+#[test]
+fn a_card_keeps_its_energy_when_another_is_taken_out() {
+    let card = |id, name| (id, name, "GpuNvidia", &["GPU Package"][..]);
+    let meters = |cards: &[_]| {
+        let power = with_power("Some CPU", cards).power.unwrap();
+        power.parts.into_iter().map(|part| part.meter).collect::<Vec<_>>()
+    };
+    let [old, new] = ["NVIDIA GeForce GTX 1080", "NVIDIA GeForce RTX 4070"];
+    assert_eq!(meters(&[card("/gpu-nvidia/0", old), card("/gpu-nvidia/1", new)]), ["cpu", old, new]);
+    assert_eq!(meters(&[card("/gpu-nvidia/0", new)]), ["cpu", new]);
+    let twins = [card("/gpu-nvidia/0", new), card("/gpu-nvidia/1", new)];
+    assert_eq!(meters(&twins), ["cpu", new, "NVIDIA GeForce RTX 4070 (2)"]);
+}
+
+#[test]
+fn a_graphics_card_counts_with_all_of_it() {
+    for (kind, powers) in [
+        ("GpuAmd", &["GPU Core", "GPU PPT", "GPU SoC", "GPU Package"][..]),
+        ("GpuIntel", &["GPU Package", "GPU Total"]),
+        ("GpuNvidia", &["GPU Package", "12VHPWR Connector", "12VHPWR Pin 1"]),
+    ] {
+        let mut monitor = with_power("Some CPU", &[("/card", "A card", kind, powers)]);
+        let whole = powers.iter().position(|name| *name == "GPU Total").or(powers.iter().position(|name| *name == "GPU Package"));
+        let id = monitor.history.id(&format!("/card/power/{}", whole.unwrap()));
+        assert_eq!(monitor.power.unwrap().parts[1].series, id, "{kind}");
+    }
+}
+
+#[test]
+fn a_minute_goes_on_record_as_one_line_with_every_part() {
+    let mut monitor = monitor();
+    monitor.recorder.on = true;
+    let start = Instant::now();
+    let day = Day::new(2026, 12, 30);
+    for second in 0..=60 {
+        let moment = Moment { day, minute: 14 * 60 + 5 + second / 60 };
+        let watts = if second == 30 { 200.0 } else { 100.0 };
+        let now = start + Duration::from_secs(second.into());
+        read_at(&mut monitor, now, moment, &[(CPU_POWER, watts), (TCTL, 60.0), (HARD_DISK, 35.0)]);
+    }
+    let due = monitor.recorder.take_due();
+    let [row] = &due.rows[..] else { panic!("{:?}", due.rows) };
+    let row = row.cells();
+    let cell = |name: &str| row.iter().find(|(header, _)| header == name).unwrap_or_else(|| panic!("no {name} in {row:?}")).1.as_str();
+    assert_eq!(cell("Time"), "2026-12-30 14:05");
+    assert_eq!((cell("CPU Tctl C"), cell("CPU Tctl C max")), ("60.0", "60.0"));
+    assert_eq!((cell("CPU W"), cell("CPU W max")), ("101.7", "200.0"));
+    assert_eq!(cell("Storage WDC WD40EZRX-00SPEB0 C"), "35.0");
+    assert_eq!(cell("GPU W"), "", "a gap stays a gap");
+    assert!(row.len() < 100 && !row.iter().any(|(name, _)| name.contains("Core 1")), "single cores would be too much");
 }

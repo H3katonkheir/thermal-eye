@@ -120,7 +120,9 @@ the `THERMAL_EYE_CONFIG` environment variable points the app at a different sett
 
 ## Releasing
 
-1. Set the new `version` in `Cargo.toml`, name it in `CHANGELOG.md`, and merge that to `prod`.
+1. Set the new `version` in `Cargo.toml`, put it with its date at the top of `CHANGELOG.md`,
+   and merge that to `prod`. What was listed there as unreleased goes out too, so move it
+   under the new version.
 2. Wait for GitHub to build and try it.
 3. Run `.\release.ps1` on the PC with the signing key.
 

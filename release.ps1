@@ -12,9 +12,10 @@ if ((git rev-parse HEAD) -ne $commit -or (git status --porcelain)) {
     throw 'Check out prod as it is on GitHub first, with nothing changed'
 }
 
-$changes = (Get-Content CHANGELOG.md -Raw -Encoding UTF8) -split '(?m)^## ' |
-    Where-Object { $_.StartsWith("v$version ") }
-if (-not $changes) { throw "CHANGELOG.md does not name v$version" }
+# Anything above this version in the changelog, such as "Unreleased", is in prod too, and would
+# go out without a word.
+$changes = ((Get-Content CHANGELOG.md -Raw -Encoding UTF8) -split '(?m)^## ')[1]
+if (-not "$changes".StartsWith("v$version ")) { throw "CHANGELOG.md does not start with v$version" }
 
 $run = gh run list --workflow build.yml --branch prod --commit $commit --status success --json databaseId --jq '.[0].databaseId'
 if (-not $run) { throw "GitHub has not built $commit yet, or it failed there" }

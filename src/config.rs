@@ -53,6 +53,8 @@ pub struct Config {
     /// The size of everything in the window, in percent of what Windows asks for.
     pub zoom: u32,
     pub graph_open: bool,
+    /// Name the lines of the graph where they end.
+    pub graph_labels: bool,
     /// The note under the graph on how to choose its lines has been closed.
     pub graph_tip_dismissed: bool,
     /// Span of the Max and Min figures, and of the graph.
@@ -103,6 +105,7 @@ impl Default for Config {
             compact: false,
             zoom: 100,
             graph_open: false,
+            graph_labels: true,
             graph_tip_dismissed: false,
             window_seconds: 300,
             expanded: Vec::new(),

@@ -1136,6 +1136,34 @@ fn temperatures_and_usage_each_name_their_lines() {
 }
 
 #[test]
+fn the_names_on_the_graph_can_be_turned_off() {
+    let names = |widget: &Harness| {
+        let right = |rect: &Rect| rect.left() > widget.plot().center().x && rect.top() > widget.plot().top();
+        ["CPU", "GPU"].map(|name| widget.all(name).into_iter().filter(right).count())
+    };
+    // The column headings say "now" as well, further up.
+    let now = |widget: &Harness| *widget.all("now").last().unwrap();
+    let mut widget = Harness::new(Config { graph_open: true, ..Config::default() });
+    let (before, height) = (now(&widget).center().x, widget.height());
+    assert_eq!(names(&widget), [2, 2]);
+
+    widget.open_settings();
+    widget.click_text("Graph labels");
+    widget.click_text("Done");
+    assert_eq!(names(&widget), [0, 0]);
+    let end = now(&widget);
+    assert!(end.center().x > before + 30.0, "the lines take the room that the names had");
+    assert!(end.right() < widget.width() - 1.0);
+    assert_eq!(widget.height(), height);
+
+    let plot = widget.plot();
+    widget.after(|monitor| (0..200).for_each(|_| monitor.ingest(&sample(45.0))));
+    widget.hover(plot.center());
+    let named = widget.all("CPU").into_iter().any(|rect| plot.contains(rect.center()));
+    assert!(widget.shows_part(" ago") && named, "pointing at the graph still names them");
+}
+
+#[test]
 fn a_graphics_cards_sensors_say_so_on_the_graph() {
     let graphed = keys(&["t:/gpu-amd/5/temperature/0", "t:/amdcpu/0/temperature/3"]);
     let mut widget = Harness::new(Config { graph_open: true, graphed, ..Config::default() });
@@ -1337,7 +1365,8 @@ fn components_that_do_not_fit_on_one_line_go_on_the_next() {
 #[test]
 fn switches_work_from_anywhere_on_their_row() {
     type Setting = fn(&Config) -> bool;
-    let switches: [(&str, bool, Setting); 4] = [
+    let switches: [(&str, bool, Setting); 5] = [
+        ("Graph labels", true, |config| config.graph_labels),
         ("Start minimised", false, |config| config.start_minimized),
         ("Temperature in tray", true, |config| config.tray_icon),
         ("Hide taskbar button", true, |config| config.hide_taskbar_button),
@@ -1889,6 +1918,8 @@ fn every_layout_fits_its_text() {
                         let mut widget = Harness::new(Config {
                             compact,
                             graph_open: !settings,
+                            // Half of the cases with the names, and half without.
+                            graph_labels: seen.is_none(),
                             graphed: keys(&["cpu", "gpu0", "ram", "storage", "system", POWER]),
                             columns: shown(hot, max, cool, min),
                             window_seconds,

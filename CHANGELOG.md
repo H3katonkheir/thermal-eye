@@ -80,7 +80,8 @@
 - The graph gives temperatures and usage a scale each, so usage lines are no
   longer dashed. Temperatures run from 20° to 100°, or further when they have to,
   lines are named where they end, and a part's limit appears once the part comes
-  near it.
+  near it. **Graph labels** in Settings turns the names off, which leaves the lines
+  more room.
 - Graph colours stay apart for colour-blind eyes, and taking a row off the graph
   no longer changes the colours of the others. **Hot** and **Avg** now apply to
   single sensors too.

@@ -122,7 +122,8 @@ The span selector, from Live to 24h, controls Max, Min and the graph together. L
 no span, so Max and Min are left out. Avg always shows; the others can be turned on or off
 under **Columns** in Settings (Hot and Max are on at first), and the window narrows to
 match. The graph starts again when the app closes. To start it again yourself, click the
-bin after the spans. **Undo** takes its place for ten seconds.
+bin after the spans. **Undo** takes its place for ten seconds. To leave out the names at the
+ends of its lines, turn off **Graph labels** in Settings.
 
 - **CPU temperature:** Hot and Max include Tctl, the value a Ryzen's fans follow. Avg uses
   only the die sensors, because Tctl can read well above them. Some older Ryzens add up to

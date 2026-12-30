@@ -216,6 +216,10 @@ impl ThermalEye {
             *on = !*on;
         }
 
+        if form.switch("Graph labels", "Names at the ends of the lines", self.config.graph_labels) {
+            self.config.graph_labels = !self.config.graph_labels;
+        }
+
         let zoom = &mut self.config.zoom;
         let hint = match *zoom {
             LEAST_ZOOM => format!("{LEAST_ZOOM}%, the least there is"),

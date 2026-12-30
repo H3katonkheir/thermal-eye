@@ -100,6 +100,8 @@ pub struct Plot<'a> {
     /// Shown while there are no lines.
     pub hint: &'a str,
     pub thresholds: Vec<Threshold>,
+    /// Name the lines where they end.
+    pub labels: bool,
     pub fahrenheit: bool,
     pub seconds: u32,
     /// The row being pointed at, if it is on the graph.
@@ -113,6 +115,8 @@ const LEFT_AXIS_POWER: f32 = 50.0;
 const NAMES: Rangef = Rangef { min: 38.0, max: 94.0 };
 const NAME_LEFT: f32 = 13.0;
 const NAME_RIGHT: f32 = 8.0;
+/// Room at the right without the names: half of "now" under the end, and some space.
+const RIGHT_UNNAMED: f32 = 20.0;
 const TIME_AXIS: f32 = 22.0;
 const TOP: f32 = 8.0;
 const LANE_GAP: f32 = 14.0;
@@ -191,8 +195,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
     // The rows read out what the lines end at, so the name is enough here.
     describe(&response, Role::Image, &format!("Graph of the last {}", age(plot.seconds)), None);
     let painter = ui.painter().with_clip_rect(rect);
-    let names = plot.lines.iter().map(|line| text_width(ui, &line.name, &body(SMALL)).ceil()).fold(0.0, f32::max);
-    let right_axis = NAME_LEFT + NAMES.clamp(names) + NAME_RIGHT;
+    let right_axis = if plot.labels {
+        let names = plot.lines.iter().map(|line| text_width(ui, &line.name, &body(SMALL)).ceil()).fold(0.0, f32::max);
+        NAME_LEFT + NAMES.clamp(names) + NAME_RIGHT
+    } else {
+        RIGHT_UNNAMED
+    };
     let has_power = plot.lines.iter().any(|line| line.measure == Measure::Power);
     let area = Rect::from_min_max(
         pos2(rect.left() + if has_power { LEFT_AXIS_POWER } else { LEFT_AXIS }, rect.top() + TOP),
@@ -243,7 +251,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, plot: &Plot) {
     for (place, name) in limits {
         draw_outlined(&painter, place, &name);
     }
-    name_ends(ui, &painter, &lanes, plot);
+    mark_ends(ui, &painter, &lanes, plot);
 
     if let Some(pointer) = response.hover_pos().filter(|pos| area.expand2(vec2(0.0, 6.0)).contains(*pos)) {
         hover(ui, &painter, area, &lanes, pointer, plot);
@@ -346,8 +354,9 @@ fn draw_outlined(painter: &Painter, place: Pos2, text: &Arc<Galley>) {
     painter.galley(place, text.clone(), SOFT);
 }
 
-/// Names each row's line at its newest point, so the graph needs no key.
-fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 3], plot: &Plot) {
+/// Marks each row's line at its newest point, and names it there unless that is turned off,
+/// so the graph needs no key.
+fn mark_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 3], plot: &Plot) {
     for (number, lane) in lanes.iter().enumerate() {
         let Some(lane) = lane else { continue };
         let mut ends: Vec<(f32, &Line)> = Vec::new();
@@ -360,20 +369,28 @@ fn name_ends(ui: &Ui, painter: &Painter, lanes: &[Option<Lane>; 3], plot: &Plot)
                 }
             }
         }
+        let shade = |line: &Line| if plot.pointed.is_some_and(|key| key != line.key) { 0.3 } else { 1.0 };
+        let dot = |y: f32, line: &Line| {
+            let end = pos2(lane.rect.right(), y);
+            painter.circle_filled(end, 5.0, WELL);
+            painter.circle_filled(end, 3.5, line.color.gamma_multiply(shade(line)));
+        };
+        if !plot.labels {
+            ends.iter().for_each(|(y, line)| dot(*y, line));
+            continue;
+        }
         ends.sort_by(|a, b| a.0.total_cmp(&b.0));
         ends.truncate(((lane.rect.height() + LABEL_H) / LABEL_H) as usize);
         let places = spread(ends.iter().map(|(y, _)| *y).collect(), lane.rect.bottom());
         let left = lane.rect.right() + NAME_LEFT;
         let room = painter.clip_rect().right() - NAME_RIGHT - left;
-        let shade = |line: &Line| if plot.pointed.is_some_and(|key| key != line.key) { 0.3 } else { 1.0 };
         let named = || ends.iter().zip(&places).map(|((y, line), place)| (pos2(lane.rect.right(), *y), *place, *line));
         // A name that had to move aside is next to another line's end, so tie it to its own.
         for (end, place, line) in named().filter(|(end, place, _)| (place - end.y).abs() > 2.0) {
             painter.line_segment([end, pos2(left - 2.0, place)], Stroke::new(1.0, line.color.gamma_multiply(shade(line))));
         }
         for (end, place, line) in named() {
-            painter.circle_filled(end, 5.0, WELL);
-            painter.circle_filled(end, 3.5, line.color.gamma_multiply(shade(line)));
+            dot(end.y, line);
             let name = fit_text(ui, &line.name, &body(SMALL), room);
             painter.text(pos2(left, place), Align2::LEFT_CENTER, name, body(SMALL), SOFT.gamma_multiply(shade(line)));
         }

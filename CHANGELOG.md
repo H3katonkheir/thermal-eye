@@ -56,6 +56,8 @@
 
 ### New look
 
+- **Ctrl** with **+** or **−** makes the whole window larger or smaller, **Ctrl** with
+  **0** puts it back, and **Zoom** in Settings does the same. The size is remembered.
 - Each row has larger numbers over a bar that fills as the part nears its limit,
   in place of the ring. The window is narrower, and an opened CPU row takes less
   than half the room it did.

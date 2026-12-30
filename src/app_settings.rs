@@ -215,6 +215,19 @@ impl ThermalEye {
         if let Some(on) = form.chips("Columns", hint, &chips).and_then(|clicked| optional[clicked].setting(columns)) {
             *on = !*on;
         }
+
+        let zoom = &mut self.config.zoom;
+        let hint = match *zoom {
+            LEAST_ZOOM => format!("{LEAST_ZOOM}%, the least there is"),
+            now if now == self.most_zoom => format!("{now}%, the most that fits"),
+            now => format!("{now}%, or press Ctrl and + or −"),
+        };
+        match form.buttons("Zoom", &hint, &["Reset", "Smaller", "Larger"]) {
+            Some(0) => *zoom = 100,
+            Some(1) => *zoom -= ZOOM_STEP,
+            Some(_) => *zoom += ZOOM_STEP,
+            None => {}
+        }
     }
 
     fn window_settings(&mut self, form: &mut Form, monitor: &Monitor) {

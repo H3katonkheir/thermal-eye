@@ -4,6 +4,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use eframe::egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
 use eframe::egui::{
     self, Align, Color32, ColorImage, Context, CornerRadius, FontId, Key, Pos2, Rangef, Rect, Response, Role, ScrollArea, Sense,
     Stroke, StrokeKind, TextureFilter, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel, pos2, vec2,
@@ -33,6 +34,25 @@ const GRAPH_TIP_H: f32 = 32.0;
 const BOTTOM_PAD: f32 = 8.0;
 /// Space kept free around the window when it grows towards the screen height.
 const SCREEN_MARGIN: f32 = 90.0;
+
+/// Zoom levels, in percent. How far it goes up also depends on the screen.
+const LEAST_ZOOM: u32 = 70;
+const MOST_ZOOM: u32 = 300;
+const ZOOM_STEP: u32 = 10;
+/// What the full view needs with every column, a notice, the graph with power, and two rows.
+/// The rest scrolls.
+const LEAST_ROOM: Vec2 = vec2(
+    620.0,
+    FULL.title_h
+        + NOTICE_H
+        + FULL.header_h
+        + 2.0 * FULL.row_h
+        + GRAPH_CONTROLS_H
+        + GRAPH_PLOT_H
+        + graph::EXTRA_LANE_H
+        + GRAPH_TIP_H
+        + BOTTOM_PAD,
+);
 
 /// The spans of the history, and how wide each is in the selector.
 const SPANS: [(&str, u32, f32); 7] = [
@@ -206,6 +226,11 @@ pub fn window_width(config: &Config) -> f32 {
     Grid::new(config).width
 }
 
+/// How many times larger than usual everything is.
+pub fn zoom_factor(config: &Config) -> f32 {
+    config.zoom.clamp(LEAST_ZOOM, MOST_ZOOM) as f32 / 100.0
+}
+
 pub struct ThermalEye {
     monitor: Arc<Mutex<Monitor>>,
     commands: Sender<Command>,
@@ -216,6 +241,10 @@ pub struct ThermalEye {
     heat_ramp: TextureHandle,
     settings_open: bool,
     requested_size: Vec2,
+    /// The zoom of the last frame, which that size and this frame's input go by.
+    drawn_zoom: f32,
+    /// The most zoom that still fits the screen, in percent.
+    most_zoom: u32,
     /// Where the window is. Absent in tests, unless they say.
     place: Option<Place>,
     /// Just updated, and the user has not dismissed the notice yet.
@@ -238,6 +267,10 @@ impl ThermalEye {
         if !just_updated {
             config.seen_version = Some(update::CURRENT_VERSION.to_owned());
         }
+        // The zoom shortcuts are handled here, as the window has to follow.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        let drawn_zoom = ctx.zoom_factor();
+        ctx.set_zoom_factor(zoom_factor(&config));
         let mark = logo::decode(logo::MARK);
         let size = [mark.width as usize, mark.height as usize];
         let image = ColorImage::from_rgba_unmultiplied(size, &mark.rgba);
@@ -253,6 +286,8 @@ impl ThermalEye {
             heat_ramp: heat_ramp(ctx),
             settings_open: false,
             requested_size: Vec2::ZERO,
+            drawn_zoom,
+            most_zoom: MOST_ZOOM,
             place: None,
             just_updated,
             copied_at: None,
@@ -582,10 +617,38 @@ impl ThermalEye {
     }
 
     fn resize_to(&mut self, ctx: &Context, size: Vec2) {
-        if size != self.requested_size {
-            self.requested_size = size;
+        let zoom = ctx.zoom_factor();
+        if (size, zoom) != (self.requested_size, self.drawn_zoom) {
+            (self.requested_size, self.drawn_zoom) = (size, zoom);
             self.stay_on_screen(ctx, size);
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
+    }
+
+    /// Keeps the zoom within what fits `screen`, given in points as they are without zoom.
+    /// Only looks when the app starts and when the zoom changes: following the window from
+    /// screen to screen could resize it back onto the one it came from.
+    fn limit_zoom(&mut self, ctx: &Context, screen: Option<Vec2>) {
+        if let Some(screen) = screen {
+            let most = ((screen - Vec2::splat(SCREEN_MARGIN)) / LEAST_ROOM).min_elem() * 100.0;
+            // Never less than it is without zoom.
+            self.most_zoom = (most as u32 / ZOOM_STEP * ZOOM_STEP).clamp(100, MOST_ZOOM);
+        }
+        self.config.zoom = self.config.zoom.clamp(LEAST_ZOOM, self.most_zoom);
+        ctx.set_zoom_factor(zoom_factor(&self.config));
+    }
+
+    fn zoom_with_keyboard(&mut self, ctx: &Context) {
+        let pressed = |shortcut| ctx.input_mut(|input| input.consume_shortcut(shortcut));
+        // On many keyboards + is Shift and =, so that works without Shift too.
+        if pressed(&ZOOM_IN) || pressed(&ZOOM_IN_SECONDARY) {
+            self.config.zoom += ZOOM_STEP;
+        }
+        if pressed(&ZOOM_OUT) {
+            self.config.zoom -= ZOOM_STEP;
+        }
+        if pressed(&ZOOM_RESET) {
+            self.config.zoom = 100;
         }
     }
 
@@ -623,6 +686,8 @@ impl ThermalEye {
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.settings_open = false;
         }
+        let zoom = self.config.zoom;
+        self.zoom_with_keyboard(&ctx);
 
         let compact = self.config.compact;
         let settings = self.settings_open && !compact;
@@ -649,8 +714,11 @@ impl ThermalEye {
         ]
         .iter()
         .sum();
-        let screen = ctx.input(|i| i.viewport().monitor_size).map_or(1000.0, |s| s.y);
-        let room = (screen - SCREEN_MARGIN - fixed).max(grid.size.row_h * 2.0);
+        // Measured before this frame, so by the zoom of the last one.
+        let screen = ctx.input(|i| i.viewport().monitor_size).map(|size| size * self.drawn_zoom);
+        let first_frame = self.requested_size == Vec2::ZERO;
+        let room =
+            ((screen.map_or(1000.0, |size| size.y) - SCREEN_MARGIN) / ctx.zoom_factor() - fixed).max(grid.size.row_h * 2.0);
         let visible_table_h = table_h.min(room);
 
         self.title_bar(ui, &grid);
@@ -662,7 +730,8 @@ impl ThermalEye {
         }
         if settings {
             // Settings take the whole window, in place of the table and graph.
-            fixed += ui.push_id("settings", |ui| self.settings_panel(ui, &grid, &monitor)).inner;
+            let area = ScrollArea::vertical().id_salt("settings").max_height(room).auto_shrink([false, true]);
+            fixed += area.show(ui, |ui| self.settings_panel(ui, &grid, &monitor)).inner.min(room);
         } else {
             history_pressed = self.table_header(ui, &grid);
             ScrollArea::vertical().max_height(visible_table_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -686,6 +755,10 @@ impl ThermalEye {
                 Some((_, history)) => monitor.history.restore(history),
                 None => self.cleared = Some((Instant::now(), monitor.history.clear())),
             }
+        }
+        // The next frame is the first with another zoom.
+        if first_frame || self.config.zoom != zoom {
+            self.limit_zoom(&ctx, screen);
         }
         self.resize_to(&ctx, vec2(grid.width, (fixed + visible_table_h).ceil()));
         if let Some(tray) = &self.tray {

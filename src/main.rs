@@ -26,7 +26,7 @@ mod window;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{ViewportBuilder, ViewportCommand};
+use eframe::egui::{ViewportBuilder, ViewportCommand, vec2};
 
 use app::{INITIAL_HEIGHT, ThermalEye};
 use bridge::Elevation;
@@ -53,14 +53,15 @@ fn main() -> eframe::Result {
 
     let config = Config::load();
     let icon = logo::decode(logo::ICON);
-    let width = app::window_width(&config);
+    // The app sets the zoom once there is a window, so this one has to include it.
+    let size = vec2(app::window_width(&config), INITIAL_HEIGHT) * app::zoom_factor(&config);
 
     let mut viewport = ViewportBuilder::default()
         .with_title(window::TITLE)
         .with_icon(Arc::new(icon))
         .with_decorations(false)
         .with_resizable(false)
-        .with_inner_size([width, INITIAL_HEIGHT]);
+        .with_inner_size(size);
     if config.always_on_top {
         viewport = viewport.with_always_on_top();
     }

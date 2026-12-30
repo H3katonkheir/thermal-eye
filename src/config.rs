@@ -50,6 +50,8 @@ pub struct Config {
     pub fahrenheit: bool,
     pub always_on_top: bool,
     pub compact: bool,
+    /// The size of everything in the window, in percent of what Windows asks for.
+    pub zoom: u32,
     pub graph_open: bool,
     /// The note under the graph on how to choose its lines has been closed.
     pub graph_tip_dismissed: bool,
@@ -99,6 +101,7 @@ impl Default for Config {
             fahrenheit: false,
             always_on_top: false,
             compact: false,
+            zoom: 100,
             graph_open: false,
             graph_tip_dismissed: false,
             window_seconds: 300,

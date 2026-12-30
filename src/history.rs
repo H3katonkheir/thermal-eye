@@ -140,28 +140,28 @@ impl Series {
     /// Adds up the samples of the last `seconds`, by the time that `clock` says each of
     /// them stands for: with slow readings, fewer of them make up the same time.
     pub fn sum(&self, clock: &Series, seconds: u32) -> f64 {
-        let seconds = f64::from(seconds);
-        let mut passed = 0.0;
+        // A gap is a second long.
+        let mut samples = self.fine.iter().rev().zip(clock.fine.iter().rev()).map(|(&sample, &time)| {
+            let time = if time.is_nan() { 1.0 } else { time };
+            (if sample.is_nan() { 0.0 } else { f64::from(sample) }, f64::from(time))
+        });
+        let full = |bucket: &Bucket| if bucket.count == 0 { 0.0 } else { f64::from(bucket.avg) * f64::from(bucket.count) };
+        let buckets = self.coarse.iter().rev().zip(clock.coarse.iter().rev());
+        let buckets = buckets.map(|(bucket, time)| (full(bucket), full(time) + f64::from(COARSE_SECONDS - time.count)));
+        let open = (self.open_bucket.sum, clock.open_bucket.sum + f64::from(clock.open_samples - clock.open_bucket.count));
+
+        let mut left = f64::from(seconds);
         let mut total = 0.0;
-        if seconds <= FINE_SAMPLES as f64 {
-            for (&sample, &time) in self.fine.iter().rev().zip(clock.fine.iter().rev()) {
-                if passed >= seconds {
-                    break;
-                }
-                passed += if time.is_nan() { 1.0 } else { f64::from(time) };
-                total += if sample.is_nan() { 0.0 } else { f64::from(sample) };
-            }
+        let mut take = |(sum, time): (f64, f64)| {
+            // Only as much of the oldest as still belongs to the span.
+            total += if time > left { sum * left / time } else { sum };
+            left -= time;
+            left > 0.0
+        };
+        if seconds as usize <= FINE_SAMPLES {
+            _ = samples.all(&mut take);
         } else {
-            total = self.open_bucket.sum;
-            for (bucket, time) in self.coarse.iter().rev().zip(clock.coarse.iter().rev()) {
-                if passed >= seconds {
-                    break;
-                }
-                let sum = |bucket: &Bucket| if bucket.count == 0 { 0.0 } else { f64::from(bucket.avg) * f64::from(bucket.count) };
-                // A gap is a second long.
-                passed += sum(time) + f64::from(COARSE_SECONDS - time.count);
-                total += sum(bucket);
-            }
+            _ = std::iter::once(open).chain(buckets).all(&mut take);
         }
         total
     }
@@ -358,6 +358,18 @@ mod tests {
         }
         for seconds in [300, 3600, 6 * 3600] {
             assert_eq!(series.sum(&clock, seconds), 100.0 * f64::from(seconds), "{seconds}");
+        }
+        // Nor further, however much of a minute has gone by since the last full one.
+        for idle in [1, 59, 60, 61] {
+            (0..6 * 3600 + idle).for_each(|_| {
+                series.push(0.0);
+                clock.push(1.0);
+            });
+            assert_eq!(series.sum(&clock, 6 * 3600), 0.0, "{idle}");
+            (0..60 - idle % 60).for_each(|_| {
+                series.push(200.0);
+                clock.push(1.0);
+            });
         }
     }
 

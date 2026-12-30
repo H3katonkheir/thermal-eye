@@ -77,11 +77,17 @@ static class Helper
         // kind. This is the library's own order: Intel graphics are found through the CPU.
         void Enable(string kind, Action enable)
         {
-            try { enable(); }
-            catch (Exception e)
+            var search = Task.Run(() =>
             {
-                reader.AddProblem(kind, $"No {kind} sensors, looking for them failed: {e.GetType().Name}: {e.Message}");
-            }
+                try { enable(); }
+                catch (Exception e)
+                {
+                    reader.AddProblem(kind, $"No {kind} sensors, looking for them failed: {e.GetType().Name}: {e.Message}");
+                }
+            });
+            // Hard disks may have to spin up for this. The rest goes on without what takes
+            // even longer, and its readings come in once it is found.
+            if (!search.Wait(30_000)) reader.AddProblem($"{kind} slow", $"Looking for {kind} sensors takes more than 30 seconds");
         }
 
         var computer = new Computer();
@@ -89,13 +95,8 @@ static class Helper
         Enable("motherboard", () => computer.IsMotherboardEnabled = true);
         Enable("CPU", () => computer.IsCpuEnabled = true);
         Enable("memory", () => computer.IsMemoryEnabled = true);
-        // These wait for every card and drive to answer. The rest goes on without one that won't.
-        var others = Task.Run(() =>
-        {
-            Enable("graphics", () => computer.IsGpuEnabled = true);
-            Enable("drive", () => computer.IsStorageEnabled = true);
-        });
-        if (!others.Wait(30_000)) reader.AddProblem("others", "A graphics card or drive takes more than 30 seconds to answer");
+        Enable("graphics", () => computer.IsGpuEnabled = true);
+        Enable("drive", () => computer.IsStorageEnabled = true);
         return computer;
     }
 
@@ -105,14 +106,12 @@ static class Helper
         var buffer = new MemoryStream(32 * 1024);
         string? signature = null;
 
-        // Loads and power are counted from the previous reading, so the first one is no use.
-        reader.Read(computer.Hardware, patience: 2);
-
         var clock = System.Diagnostics.Stopwatch.StartNew();
         long next = 0;
         for (int frame = 0; frame < maxFrames; frame++)
         {
-            var readings = reader.Read(computer.Hardware);
+            // The first answers take a little longer.
+            var readings = reader.Read(computer.Hardware, patience: frame == 0 ? 2 : 0.2);
             while (reader.Problems.TryDequeue(out var problem)) Report(pipe, problem);
 
             var currentSignature = string.Join('|', readings.SelectMany(r => r.Sensors).Select(s => s.Identifier));

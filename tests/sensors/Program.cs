@@ -12,33 +12,67 @@ bool Soon(Func<bool> right) => SpinWait.SpinUntil(right, 4000);
 
 float? Value(List<Reading> readings, Device device) => readings.Single(r => r.Device == device).Values.Single();
 
+HardwareType[] kinds =
+    [HardwareType.SuperIO, HardwareType.Cpu, HardwareType.Memory, HardwareType.GpuAmd, HardwareType.Storage];
+foreach (var silent in kinds)
 {
     var free = new ManualResetEventSlim();
-    var cpu = new Device("cpu", HardwareType.Cpu, _ => 50);
-    var card = new Device("card", HardwareType.GpuAmd, _ => { free.Wait(4000); return 60; });
-    var drive = new Device("drive", HardwareType.Storage, n => { free.Wait(4000); return n == 1 ? 100 : 7; });
-    var reader = new Reader();
-    var reading = Task.Run(() => reader.Read([cpu, card, drive]));
-    Check("A card and a drive that don't answer hold up nothing else", reading.Wait(2000)
-        && Value(reading.Result, cpu) == 50 && Value(reading.Result, card) is null && Value(reading.Result, drive) is null);
-
+    // The first answer of a drive is always 100%.
+    Device[] devices = [.. kinds.Select(kind => new Device($"{kind}", kind, n =>
+    {
+        if (kind == silent) free.Wait(4000);
+        return n == 1 ? 100 : 7;
+    }))];
+    var reader = new Reader(second: 100);
+    // What each says first, at the same moment for those that answer.
+    Dictionary<Device, float?> Listen(Func<Device, bool> isExpected)
+    {
+        Dictionary<Device, float?> heard = [];
+        Soon(() =>
+        {
+            var readings = reader.Read(devices);
+            heard = devices.ToDictionary(device => device, device => Value(readings, device));
+            return devices.Where(isExpected).All(device => heard[device] is not null);
+        });
+        return heard;
+    }
+    Check($"{silent}: holds up nothing else while it doesn't answer",
+        Listen(device => device.HardwareType != silent).All(said => said.Value == (said.Key.HardwareType == silent ? null : 7)));
     free.Set();
-    Check("They count once they answer", Soon(() => Value(reader.Read([cpu, card, drive]), card) == 60));
-    float? first = null;
-    Soon(() => (first = Value(reader.Read([cpu, card, drive]), drive)) is not null);
-    Check("The first thing a drive says is thrown away", first == 7);
+    Check($"{silent}: counts once it answers, without the first thing it says",
+        Listen(_ => true).All(said => said.Value == 7));
+}
+foreach (var kind in new[] { HardwareType.Memory, HardwareType.Storage })
+{
+    var free = new ManualResetEventSlim();
+    var silent = new Device("silent", kind, _ => { free.Wait(4000); return 1; });
+    var other = new Device("other", kind, _ => 2);
+    var reader = new Reader(second: 100);
+    Check($"{kind}: one that doesn't answer holds up no other", Soon(() =>
+    {
+        var readings = reader.Read([silent, other]);
+        return Value(readings, other) == 2 && Value(readings, silent) is null;
+    }));
+    free.Set();
 }
 {
-    var free = new ManualResetEventSlim();
-    var drive = new Device("drive", HardwareType.Storage, n => { if (n == 3) free.Wait(4000); return n; });
-    var reader = new Reader(second: 20);
-    Soon(() => Value(reader.Read([drive]), drive) == 2);
-    Check("What a drive said last counts while it is busy",
-        Soon(() => Value(reader.Read([drive]), drive) == 2 && drive.Asked == 3) && Value(reader.Read([drive]), drive) == 2);
-    Check("But not for longer than half a minute", Soon(() => Value(reader.Read([drive]), drive) is null));
+    const int second = 50;
+    var free = new ManualResetEventSlim(true);
+    int answers = 0;
+    var drive = new Device("drive", HardwareType.Storage, n => { free.Wait(4000); return answers = n; });
+    var reader = new Reader(second);
+    float? Says() => Value(reader.Read([drive]), drive);
+    for (long start = Environment.TickCount64; Environment.TickCount64 - start < 40 * second;) Says();
+    free.Reset();
+    Soon(() => { Says(); return drive.Asked > answers; });
+    Check("What a device said last counts while it is busy", Says() == answers && reader.Problems.IsEmpty);
+    Check("But not for longer than half a minute", Soon(() => Says() is null));
+    string? line = null;
+    Check("The log says that it is silent",
+        Soon(() => { Says(); return reader.Problems.TryDequeue(out line); }) && line == "drive has not answered for 30 seconds");
     free.Set();
-    Check("It counts again once it answers", Soon(() => Value(reader.Read([drive]), drive) >= 3));
-    Check("The log says that it was slow", reader.Problems.TryPeek(out var line) && line.StartsWith("drive took "));
+    Check("It counts again once it answers", Soon(() => Says() is not null));
+    Check("The log says that it was slow", reader.Problems.TryDequeue(out line) && line!.StartsWith("drive took "));
 }
 {
     var free = new ManualResetEventSlim();
@@ -88,30 +122,36 @@ float? Value(List<Reading> readings, Device device) => readings.Single(r => r.De
 }
 {
     const int second = 100;
-    long answered = 0;
-    var rests = new List<long>();
-    var quick = new Device("quick", HardwareType.Storage, n => n);
-    var slow = new Device("slow", HardwareType.Storage, n =>
+    (Device Device, List<long> Rests) MakeSlow(HardwareType kind)
     {
-        if (n > 2) rests.Add(Environment.TickCount64 - answered);
-        Thread.Sleep(2 * second);
-        answered = Environment.TickCount64;
-        return n;
-    });
+        long answered = 0;
+        var rests = new List<long>();
+        return (new Device($"{kind}", kind, n =>
+        {
+            if (n > 2) rests.Add(Environment.TickCount64 - answered);
+            Thread.Sleep(2 * second);
+            answered = Environment.TickCount64;
+            return n;
+        }), rests);
+    }
+    var quick = new Device("quick", HardwareType.Storage, n => n);
+    var drive = MakeSlow(HardwareType.Storage);
+    var card = MakeSlow(HardwareType.GpuAmd);
     var reader = new Reader(second);
     for (int i = 0; i < 30; i++)
     {
-        reader.Read([quick, slow]);
+        reader.Read([quick, drive.Device, card.Device]);
         Thread.Sleep(second);
     }
     Check("A drive that is quick is asked every second", quick.Asked >= 25);
     Check("One that is slow gets a rest, too short for a hard disk to park its heads",
-        rests.Count > 0 && rests.All(rest => rest >= 4 * second) && rests.Min() < 8 * second);
+        drive.Rests.Count > 0 && drive.Rests.All(rest => rest >= 4 * second) && drive.Rests.Min() < 8 * second);
+    Check("Other devices don't need one", card.Rests.Min() < 4 * second);
 }
 {
     var chip = new Device("chip", HardwareType.SuperIO, _ => 40);
     var board = new Device("board", HardwareType.Motherboard, _ => 1, SensorType.Voltage) { Parts = [chip] };
-    var readings = new Reader().Read([board]);
+    var readings = new Reader().Read([board], patience: 4);
     Check("The parts of a device count too, and what the UI has no use for doesn't",
         readings.Count == 2 && readings[0].Values.Length == 0 && Value(readings, chip) == 40);
 }

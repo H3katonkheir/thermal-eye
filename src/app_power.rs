@@ -82,8 +82,8 @@ impl ThermalEye {
         }
         let help = format!(
             "What the {measured} draw, going by their own sensors.\n\
-             Drives, fans, the motherboard, the screen and what the\n\
-             power supply loses are not measured, so the PC uses more"
+             Drives, fans, the motherboard, the screen and what the power \
+             supply loses are not measured, so the PC uses more"
         );
         let help = if power_parts(monitor, power).count() == 1 { help.replacen(" draw,", " draws,", 1) } else { help };
         // Only over the name, or it would cover what the row opens to show.

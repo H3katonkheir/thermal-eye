@@ -40,7 +40,7 @@ const LEAST_ZOOM: u32 = 70;
 const MOST_ZOOM: u32 = 300;
 const ZOOM_STEP: u32 = 10;
 /// What the full view needs with every column, a notice, the graph with power, and two rows.
-/// The rest scrolls.
+/// The rest scrolls. A second notice takes the place of one of the rows.
 const LEAST_ROOM: Vec2 = vec2(
     620.0,
     FULL.title_h
@@ -717,8 +717,7 @@ impl ThermalEye {
         // Measured before this frame, so by the zoom of the last one.
         let screen = ctx.input(|i| i.viewport().monitor_size).map(|size| size * self.drawn_zoom);
         let first_frame = self.requested_size == Vec2::ZERO;
-        let room =
-            ((screen.map_or(1000.0, |size| size.y) - SCREEN_MARGIN) / ctx.zoom_factor() - fixed).max(grid.size.row_h * 2.0);
+        let room = ((screen.map_or(1000.0, |size| size.y) - SCREEN_MARGIN) / ctx.zoom_factor() - fixed).max(grid.size.row_h);
         let visible_table_h = table_h.min(room);
 
         self.title_bar(ui, &grid);

@@ -435,6 +435,12 @@ fn zoom_stops_where_the_full_view_would_not_fit_the_screen() {
     for screen_height in [600.0, 800.0, 1080.0, 1400.0, 2160.0] {
         let mut widget = Harness::new(Config { expanded: expanded.clone(), graph_open: true, ..Config::default() });
         widget.screen_height = screen_height;
+        // As tall as it gets: two notices, and a graph with power.
+        widget.app.config.metrics.power = true;
+        widget.after(|monitor| {
+            monitor.pawnio = PawnIo::Missing;
+            monitor.update = UpdateState::Ready("10.10.10".into());
+        });
         (0..40).for_each(|_| widget.ctrl(Key::Plus));
         let (percent, factor) = widget.zoom();
         assert!((100..=MOST_ZOOM).contains(&percent));

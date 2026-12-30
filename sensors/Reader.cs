@@ -29,16 +29,17 @@ sealed class Reader(int second = 1000)
         if (reported.TryAdd(subject, true)) Problems.Enqueue(problem);
     }
 
-    // What every device says now. This waits for all of them but the drives.
-    public List<Reading> Read(IEnumerable<IHardware> devices)
+    public static IEnumerable<IHardware> Flatten(IEnumerable<IHardware> devices) =>
+        devices.SelectMany(device => Flatten(device.SubHardware).Prepend(device));
+
+    // What every device says now, or said last if it takes longer than `patience`, in seconds.
+    public List<Reading> Read(IEnumerable<IHardware> computer, double patience = 0.2)
     {
-        List<Reading> readings = [];
-        foreach (var device in devices)
-        {
-            readings.Add(device.HardwareType == HardwareType.Storage ? Latest(device) : Update(device));
-            readings.AddRange(Read(device.SubHardware));
-        }
-        return readings;
+        List<IHardware> devices = [.. Flatten(computer)];
+        Task[] questions = [.. devices.Where(CanStall).Select(Ask)];
+        var readings = devices.Where(device => !CanStall(device)).ToDictionary(device => device, Update);
+        Task.WaitAll(questions, (int)(patience * second));
+        return [.. devices.Select(device => readings.GetValueOrDefault(device) ?? Latest(device))];
     }
 
     // Reads one device, however long that takes.
@@ -67,51 +68,71 @@ sealed class Reader(int second = 1000)
         return new(device, sensors, [.. sensors.Select(sensor => sensor.Value)]);
     }
 
-    // A drive can take 20 seconds to answer when it is busy, or has to spin up. So each is
-    // asked on the side, and what it said last counts until it answers, for a minute at most.
-    sealed class Drive(Answer last, Task<Answer> question)
+    // Some devices can take 10 or 20 seconds to answer: a drive that is busy or has to spin
+    // up, and a graphics card now and then while the CPU is busy (LibreHardwareMonitor issue
+    // 2534). They are asked on the side, and what one said last counts for half a minute.
+    bool CanStall(IHardware device) =>
+        device.HardwareType == HardwareType.Storage || brands.ContainsKey(device.HardwareType);
+
+    // Cards of one brand take turns, because AMD's library is not made for two questions at
+    // once.
+    readonly Dictionary<HardwareType, object> brands = new()
+    {
+        [HardwareType.GpuAmd] = new(), [HardwareType.GpuNvidia] = new(), [HardwareType.GpuIntel] = new(),
+    };
+
+    sealed record Answer(Reading Reading, long Time, long RestsUntil);
+
+    sealed class Talk(Answer last, Task<Answer> question)
     {
         public Answer Last = last;
         public Task<Answer> Question = question;
     }
 
-    sealed record Answer(Reading Reading, long Time, long RestsUntil);
+    readonly ConditionalWeakTable<IHardware, Talk> talks = new();
 
-    readonly ConditionalWeakTable<IHardware, Drive> drives = new();
+    Task Ask(IHardware device)
+    {
+        var talk = talks.GetValue(device, _ =>
+            new(new(Now(device).Blank(), 0, 0), Task.Run(() => GetFirstAnswer(device))));
+        if (talk.Question.IsCompleted)
+        {
+            talk.Last = talk.Question.Result;
+            if (Environment.TickCount64 >= talk.Last.RestsUntil) talk.Question = Task.Run(() => GetAnswer(device));
+        }
+        return talk.Question;
+    }
 
     Reading Latest(IHardware device)
     {
-        var drive = drives.GetValue(device, _ =>
-            new(new(Now(device).Blank(), 0, 0), Task.Run(() => AskFirst(device))));
-        long now = Environment.TickCount64;
-        if (drive.Question.IsCompleted)
-        {
-            drive.Last = drive.Question.Result;
-            if (now >= drive.Last.RestsUntil) drive.Question = Task.Run(() => Ask(device));
-        }
-        return now - drive.Last.Time < 60 * second ? drive.Last.Reading : drive.Last.Reading.Blank();
+        talks.TryGetValue(device, out var talk);
+        if (talk!.Question.IsCompleted) talk.Last = talk.Question.Result;
+        bool isCurrent = Environment.TickCount64 - talk.Last.Time < 30 * second;
+        return isCurrent ? talk.Last.Reading : talk.Last.Reading.Blank();
     }
 
     // Drive activity is a delta from the previous read; the first read compares against zero
     // and reports every drive 100% busy, so take it and throw it away.
-    Answer AskFirst(IHardware drive)
+    Answer GetFirstAnswer(IHardware device)
     {
-        Update(drive);
+        GetAnswer(device);
         Thread.Sleep(second / 4);
-        return Ask(drive);
+        return GetAnswer(device);
     }
 
-    // Asking holds up the drive's other work, so a slow one then gets a rest. That is never
-    // long: some hard disks park their heads when nothing happens for 8 seconds, and doing
-    // that over and over wears them out.
-    Answer Ask(IHardware drive)
+    Answer GetAnswer(IHardware device)
     {
+        if (brands.TryGetValue(device.HardwareType, out var brand))
+        {
+            lock (brand) return new(Update(device), Environment.TickCount64, 0);
+        }
+
+        // Asking holds up a drive's other work, so a slow one then gets a rest. That is never
+        // long: some hard disks park their heads when nothing happens for 8 seconds, and doing
+        // that over and over wears them out.
         long asked = Environment.TickCount64;
-        var reading = Update(drive);
+        var reading = Update(device);
         long answered = Environment.TickCount64;
         return new(reading, answered, answered + Math.Min(5 * (answered - asked), 5 * second));
     }
-
-    // Gives the drives a chance to have their first answer ready.
-    public void AwaitDrives() => Task.WaitAll([.. drives.Select(drive => drive.Value.Question)], 2 * second);
 }

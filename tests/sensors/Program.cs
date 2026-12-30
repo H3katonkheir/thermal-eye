@@ -15,15 +15,17 @@ float? Value(List<Reading> readings, Device device) => readings.Single(r => r.De
 {
     var free = new ManualResetEventSlim();
     var cpu = new Device("cpu", HardwareType.Cpu, _ => 50);
+    var card = new Device("card", HardwareType.GpuAmd, _ => { free.Wait(4000); return 60; });
     var drive = new Device("drive", HardwareType.Storage, n => { free.Wait(4000); return n == 1 ? 100 : 7; });
     var reader = new Reader();
-    var reading = Task.Run(() => reader.Read([cpu, drive]));
-    Check("A drive that doesn't answer holds up nothing else",
-        reading.Wait(2000) && Value(reading.Result, cpu) == 50 && Value(reading.Result, drive) is null);
+    var reading = Task.Run(() => reader.Read([cpu, card, drive]));
+    Check("A card and a drive that don't answer hold up nothing else", reading.Wait(2000)
+        && Value(reading.Result, cpu) == 50 && Value(reading.Result, card) is null && Value(reading.Result, drive) is null);
 
     free.Set();
+    Check("They count once they answer", Soon(() => Value(reader.Read([cpu, card, drive]), card) == 60));
     float? first = null;
-    Soon(() => (first = Value(reader.Read([cpu, drive]), drive)) is not null);
+    Soon(() => (first = Value(reader.Read([cpu, card, drive]), drive)) is not null);
     Check("The first thing a drive says is thrown away", first == 7);
 }
 {
@@ -33,10 +35,34 @@ float? Value(List<Reading> readings, Device device) => readings.Single(r => r.De
     Soon(() => Value(reader.Read([drive]), drive) == 2);
     Check("What a drive said last counts while it is busy",
         Soon(() => Value(reader.Read([drive]), drive) == 2 && drive.Asked == 3) && Value(reader.Read([drive]), drive) == 2);
-    Check("But not for longer than a minute", Soon(() => Value(reader.Read([drive]), drive) is null));
+    Check("But not for longer than half a minute", Soon(() => Value(reader.Read([drive]), drive) is null));
     free.Set();
     Check("It counts again once it answers", Soon(() => Value(reader.Read([drive]), drive) >= 3));
     Check("The log says that it was slow", reader.Problems.TryPeek(out var line) && line.StartsWith("drive took "));
+}
+{
+    var free = new ManualResetEventSlim();
+    int busy = 0, most = 0;
+    float Answer(int n)
+    {
+        most = Math.Max(most, Interlocked.Increment(ref busy));
+        if (n == 3) free.Wait(4000);
+        Interlocked.Decrement(ref busy);
+        return n;
+    }
+    var amd = new Device("amd", HardwareType.GpuAmd, Answer);
+    var other = new Device("other", HardwareType.GpuAmd, Answer);
+    var nvidia = new Device("nvidia", HardwareType.GpuNvidia, n => n);
+    var reader = new Reader();
+    bool Continues(Device device)
+    {
+        int before = device.Asked;
+        return Soon(() => { reader.Read([amd, other, nvidia], patience: 0.01); return device.Asked > before + 5; });
+    }
+    Soon(() => { reader.Read([amd, other, nvidia]); return busy == 1 && Math.Max(amd.Asked, other.Asked) == 3; });
+    Check("A card that doesn't answer holds up no other brand", Continues(nvidia));
+    free.Set();
+    Check("Cards of one brand are asked one at a time", Continues(amd) && Continues(other) && most == 1);
 }
 {
     bool gone = false;

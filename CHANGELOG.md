@@ -38,8 +38,9 @@
   and the graph stay.
 - A device that can't be read loses only its own readings. Before, all of them
   stopped.
-- A drive that is busy or has to spin up holds up only its own readings. Before, all
-  of them stood still until it answered, which could take 20 seconds.
+- A drive that is busy or has to spin up, or a graphics card that takes its time,
+  holds up only its own readings. Before, all of them stood still until it answered,
+  which could take 10 or 20 seconds.
 - A new graphics driver no longer leaves the card's readings frozen.
 - Memory use no longer grows by about 80 MB a day.
 

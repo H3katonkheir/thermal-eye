@@ -89,15 +89,15 @@ static class Helper
         Enable("motherboard", () => computer.IsMotherboardEnabled = true);
         Enable("CPU", () => computer.IsCpuEnabled = true);
         Enable("memory", () => computer.IsMemoryEnabled = true);
-        Enable("graphics", () => computer.IsGpuEnabled = true);
-        // This waits for every drive to answer. The rest goes on without one that won't.
-        var drives = Task.Run(() => Enable("drive", () => computer.IsStorageEnabled = true));
-        if (!drives.Wait(30_000)) reader.AddProblem("drives", "The drives take more than 30 seconds to answer");
+        // These wait for every card and drive to answer. The rest goes on without one that won't.
+        var others = Task.Run(() =>
+        {
+            Enable("graphics", () => computer.IsGpuEnabled = true);
+            Enable("drive", () => computer.IsStorageEnabled = true);
+        });
+        if (!others.Wait(30_000)) reader.AddProblem("others", "A graphics card or drive takes more than 30 seconds to answer");
         return computer;
     }
-
-    static IEnumerable<IHardware> Flatten(IEnumerable<IHardware> list) =>
-        list.SelectMany(h => new[] { h }.Concat(Flatten(h.SubHardware)));
 
     static void Stream(Stream pipe, Computer computer, Reader reader, int interval, int maxFrames = int.MaxValue)
     {
@@ -106,8 +106,7 @@ static class Helper
         string? signature = null;
 
         // Loads and power are counted from the previous reading, so the first one is no use.
-        reader.Read(computer.Hardware);
-        reader.AwaitDrives();
+        reader.Read(computer.Hardware, patience: 2);
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         long next = 0;
@@ -202,7 +201,7 @@ static class Helper
         using var w = new StreamWriter(path, false, new UTF8Encoding(false));
         var reader = new Reader();
         var computer = Open(reader);
-        var hardware = Flatten(computer.Hardware).ToList();
+        var hardware = Reader.Flatten(computer.Hardware).ToList();
         foreach (var h in hardware) reader.Update(h);
         Thread.Sleep(1500);
         foreach (var h in hardware) reader.Update(h);

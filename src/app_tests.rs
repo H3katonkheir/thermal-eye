@@ -524,7 +524,7 @@ fn tab_goes_through_every_control_and_each_has_a_name() {
         "Storage on the graph",
         "System, average 45°, hottest 45°",
         "System on the graph",
-        "Power, CPU and GPU only, now 90 W, 0 Wh today",
+        "Power, CPU and GPU only, now 90 W, 0 Wh in the last 5m",
         "Power on the graph",
     ];
     let graph = ["Avg", "Hot", "Usage", "Power"];
@@ -1686,11 +1686,38 @@ fn used(monitor: &mut Monitor, ago: i32, cpu: f64, gpu: f64) {
     monitor.energy.add(day, "AMD Radeon RX 9070 XT", gpu);
 }
 
+/// Adds to what the last sample used, in watt-hours, and one more of 45 after it.
+fn used_lately(monitor: &mut Monitor, watt_hours: f32) {
+    let energy = monitor.power.as_ref().unwrap().energy;
+    monitor.history.set(energy, watt_hours * 3600.0);
+    monitor.history.commit();
+    monitor.ingest(&sample(45.0));
+}
+
+#[test]
+fn the_power_row_goes_by_the_selected_span() {
+    let mut widget = Harness::new(Config::default());
+    widget.after(|monitor| {
+        used(monitor, 0, 400.0, 840.0);
+        used_lately(monitor, 2000.0);
+        monitor.history.skip(1000);
+        used_lately(monitor, 30.0);
+    });
+    for (span, expected) in
+        [("1m", "30 Wh"), ("5m", "30 Wh"), ("15m", "30 Wh"), ("1h", "2.03 kWh"), ("6h", "2.03 kWh"), ("24h", "2.03 kWh")]
+    {
+        widget.click_text(span);
+        assert!(widget.shows(expected) && widget.shows(&format!("last {span}")), "{span}: {:?}", widget.drawn);
+        assert!(!widget.shows("today") && !widget.shows("1.24 kWh"));
+    }
+    widget.click_text("Live");
+    assert!(widget.shows("90 W") && !widget.shows_part("Wh") && !widget.shows_part("last "));
+}
+
 #[test]
 fn the_power_row_adds_up_the_parts_and_says_which() {
     let mut widget = Harness::new(Config::default());
-    widget.after(|monitor| used(monitor, 0, 400.0, 840.0));
-    for text in ["Power", "90 W", "1.24 kWh", "today", "CPU and GPU only"] {
+    for text in ["Power", "90 W", "last 5m", "CPU and GPU only"] {
         assert!(widget.shows(text), "{text:?} is not among {:?}", widget.drawn);
     }
     widget.hover(widget.find("CPU and GPU only").center());
@@ -1855,7 +1882,7 @@ fn every_layout_fits_its_text() {
     ];
     let screens = [("compact", true, false), ("settings", false, true), ("graph", false, false)];
     for (hot, max, cool, min) in COLUMN_SETS {
-        for window_seconds in [LIVE, 300] {
+        for window_seconds in [LIVE, 900, 24 * 3600] {
             for (situation, set_up) in situations {
                 for seen in [None, Some("0.0.1")] {
                     for (screen, compact, settings) in screens {
@@ -1875,6 +1902,7 @@ fn every_layout_fits_its_text() {
                             // Two weeks of use, at its widest.
                             let today = Moment::now().day;
                             (0..14).for_each(|ago| m.energy.add(today.before(ago), "cpu", 10_440.0));
+                            used_lately(m, 10_440.0);
                             set_up(m);
                         });
                         widget.frame(Vec::new());

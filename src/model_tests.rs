@@ -290,26 +290,31 @@ fn processors_get_the_limit_their_maker_gives() {
 }
 
 #[test]
-fn drives_have_their_letters_before_their_names() {
+fn drives_have_their_letters_before_their_names_and_go_by_them() {
     let mut monitor = monitor();
     let plain = rows(&monitor, "storage").join("|");
     // The library ends this name in a space.
     assert!(plain.ends_with("|ADATA SU630"), "{plain}");
     let keys = |monitor: &Monitor| component(monitor, "storage").rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
-    let before = keys(&monitor);
+    let mut sorted = keys(&monitor);
+    sorted.sort();
 
     // A stick on a drive without sensors, two letters on one drive, and a drive without any.
     monitor.set_letters(vec![('C', 3), ('D', 0), ('E', 1), ('G', 1), ('H', 7)]);
     let named = [
         "C: KINGSTON SKC3000S1024G",
         "C: KINGSTON SKC3000S1024G · sensor 2",
+        "D: ADATA SU630",
         "E: G: WDC WD40EZRX-00SPEB0",
         "WDC WD1003FZEX-00MK2A0",
-        "D: ADATA SU630",
     ];
     assert_eq!(rows(&monitor, "storage"), named);
     assert_eq!(component(&monitor, "storage").probes.iter().map(|probe| probe.name.as_str()).collect::<Vec<_>>(), named);
-    assert_eq!(keys(&monitor), before, "the graph remembers drives by these");
+    let mut after = keys(&monitor);
+    after.sort();
+    assert_eq!(after, sorted, "the graph remembers drives by these");
+    let spaces = component(&monitor, "storage").rows.iter().map(|row| row.extras.len());
+    assert_eq!(spaces.collect::<Vec<_>>(), [0, 1, 1, 1, 1], "each under its own drive");
 
     monitor.ingest(SCHEMA);
     assert_eq!(rows(&monitor, "storage"), named, "also with a fresh helper");

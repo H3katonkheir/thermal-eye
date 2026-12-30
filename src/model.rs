@@ -7,9 +7,9 @@ use serde::Deserialize;
 
 use crate::day::Moment;
 use crate::driver::PawnIo;
-use crate::letters::Letter;
 use crate::energy::Energy;
 use crate::history::{History, SeriesId, Stats};
+use crate::letters::Letter;
 use crate::logfile;
 use crate::record::{Column, Recorder};
 use crate::topology::Topology;
@@ -368,8 +368,8 @@ pub struct Monitor {
     pub recorder: Recorder,
     pub topology: Topology,
     letters: Vec<Letter>,
-    /// The names of the storage rows without those letters.
-    drive_names: Vec<String>,
+    /// The storage rows without those letters, in the library's order.
+    drives: Vec<Row>,
     bindings: Vec<Binding>,
     /// When the last readings came in.
     last_values: Option<Instant>,
@@ -402,7 +402,7 @@ impl Monitor {
             recorder: Recorder::default(),
             topology,
             letters: Vec::new(),
-            drive_names: Vec::new(),
+            drives: Vec::new(),
             bindings: Vec::new(),
             last_values: None,
             cpu_temperatures: Vec::new(),
@@ -467,7 +467,7 @@ impl Monitor {
         self.recorder.follow(columns);
         (self.components, self.derived, self.limits, self.reported) = (components, derived, limits, reported);
         let storage = self.components.iter().find(|component| component.kind == Kind::Storage);
-        self.drive_names = storage.map_or(Vec::new(), |storage| storage.rows.iter().map(|row| row.label.clone()).collect());
+        self.drives = storage.map_or(Vec::new(), |storage| storage.rows.clone());
         self.name_drives();
         self.hardware = hardware
             .iter()
@@ -514,17 +514,24 @@ impl Monitor {
         self.name_drives();
     }
 
-    /// Puts its letters before the name of each drive. Only on show: the saved readings
-    /// would get other columns whenever a letter changes.
+    /// Puts its letters before the name of each drive, and the drives in that order, with
+    /// those without a letter last. Only on show: the saved readings would get other columns
+    /// whenever a letter changes.
     fn name_drives(&mut self) {
         let Some(storage) = self.components.iter_mut().find(|component| component.kind == Kind::Storage) else { return };
-        for ((row, probe), name) in storage.rows.iter_mut().zip(&mut storage.probes).zip(&self.drive_names) {
+        let letters_of = |row: &Row| {
             // The number is in the sensor's ID, as in "t:/nvme/3/temperature/0".
             let drive = row.key.split('/').nth(2).and_then(|number| number.parse::<u32>().ok());
-            let letters = self.letters.iter().filter(|(_, on)| Some(*on) == drive);
-            row.label = letters.map(|(letter, _)| format!("{letter}: ")).collect::<String>() + name;
-            probe.name.clone_from(&row.label);
+            self.letters.iter().filter(move |(_, on)| Some(*on) == drive).map(|(letter, _)| *letter)
+        };
+        storage.rows.clone_from(&self.drives);
+        // Rows of one drive stay together, because equal ones keep their order.
+        storage.rows.sort_by_key(|row| letters_of(row).next().map_or((true, ' '), |letter| (false, letter)));
+        for row in &mut storage.rows {
+            let letters: String = letters_of(row).map(|letter| format!("{letter}: ")).collect();
+            row.label.insert_str(0, &letters);
         }
+        storage.probes = probes(&storage.rows);
     }
 
     fn apply_values(&mut self, values: &[Option<f32>], now: Instant, moment: Moment) {

@@ -41,6 +41,7 @@ crashes and hangs the helper to see it replaced, and uninstalls to see that noth
 | `src/bridge.rs` | Keeps the helper running, reads its pipe |
 | `src/launcher.rs` | Starts the helper when it runs as administrator |
 | `src/autostart.rs` | The scheduled task and Start with Windows |
+| `src/letters.rs` | Which letters the drives have |
 | `src/driver.rs` | Checks for PawnIO, its version, and a new graphics driver |
 | `src/update.rs` | Finds, downloads and starts updates |
 | `src/manifest.rs` | The signed description of a release |

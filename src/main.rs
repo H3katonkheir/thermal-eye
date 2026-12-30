@@ -12,6 +12,7 @@ mod energy;
 mod graph;
 mod history;
 mod launcher;
+mod letters;
 mod logfile;
 mod logo;
 mod manifest;
@@ -96,7 +97,8 @@ fn main() -> eframe::Result {
             let ctx = creation.egui_ctx.clone();
             let mut monitor = Monitor::new(Topology::read());
             // A replay is not of this PC, or not of now.
-            if replay.is_none() {
+            let is_replay = replay.is_some();
+            if !is_replay {
                 monitor.energy = record::init();
                 monitor.recorder.on = config.keep_readings;
                 monitor.recorder.format = record::Format::of_region();
@@ -113,6 +115,9 @@ fn main() -> eframe::Result {
                 Some(path) => bridge::replay(path, monitor.clone(), ctx.clone()),
                 None => bridge::start(monitor.clone(), ctx.clone(), elevation, check_updates),
             };
+            if !is_replay {
+                letters::follow(monitor.clone(), ctx.clone());
+            }
             let tray = Tray::start(monitor.clone(), &config, window::handle(creation));
             Ok(Box::new(ThermalEye::new(&ctx, monitor, commands, config).with_tray(tray)))
         }),

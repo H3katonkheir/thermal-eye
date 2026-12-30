@@ -888,6 +888,31 @@ fn a_second_sensor_of_a_drive_keeps_its_number_in_view() {
 }
 
 #[test]
+fn a_drive_has_its_letter_in_view_wherever_it_is_named() {
+    const DRIVE: &str = "t:/hdd/1/temperature/0";
+    for (hot, max, cool, min) in COLUMN_SETS {
+        for compact in [false, true] {
+            let columns = shown(hot, max, cool, min);
+            let expanded = keys(&["storage"]);
+            let config = Config { compact, columns, expanded, graph_open: true, graphed: keys(&[DRIVE]), ..Config::default() };
+            let mut widget = Harness::new(config);
+            widget.after(|monitor| {
+                monitor.set_letters(vec![('C', 3), ('D', 0), ('E', 1), ('F', 2)]);
+                lasting(monitor, &sample_with(45.0, &[("/hdd/1/temperature/0", 62.0)]));
+            });
+            widget.frame(Vec::new());
+            let case = format!("columns {hot} {max} {cool} {min}, compact {compact}");
+            assert_tidy(&widget, &case);
+            if !compact {
+                for name in ["C: K", "D: A", "E: W", "F: W"] {
+                    assert!(widget.drawn.iter().any(|(text, _)| text.starts_with(name)), "{name} with {case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn names_stop_short_of_the_temperatures() {
     let expanded = keys(&["cpu", "gpu0", "ram", "storage", "system"]);
     let mut widget = Harness::new(Config { expanded, ..Config::default() });
@@ -1877,6 +1902,7 @@ fn every_layout_fits_its_text() {
                             (0..14).for_each(|ago| m.energy.add(today.before(ago), "cpu", 10_440.0));
                             set_up(m);
                         });
+                        widget.after(|m| m.set_letters(vec![('C', 3), ('D', 0), ('E', 1), ('F', 2), ('G', 1)]));
                         widget.frame(Vec::new());
                         let case =
                             format!("{screen}, columns {hot} {max} {cool} {min}, {window_seconds}s, {situation}, seen {seen:?}");

@@ -290,6 +290,34 @@ fn processors_get_the_limit_their_maker_gives() {
 }
 
 #[test]
+fn drives_have_their_letters_before_their_names() {
+    let mut monitor = monitor();
+    let plain = rows(&monitor, "storage").join("|");
+    // The library ends this name in a space.
+    assert!(plain.ends_with("|ADATA SU630"), "{plain}");
+    let keys = |monitor: &Monitor| component(monitor, "storage").rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
+    let before = keys(&monitor);
+
+    // A stick on a drive without sensors, two letters on one drive, and a drive without any.
+    monitor.set_letters(vec![('C', 3), ('D', 0), ('E', 1), ('G', 1), ('H', 7)]);
+    let named = [
+        "C: KINGSTON SKC3000S1024G",
+        "C: KINGSTON SKC3000S1024G · sensor 2",
+        "E: G: WDC WD40EZRX-00SPEB0",
+        "WDC WD1003FZEX-00MK2A0",
+        "D: ADATA SU630",
+    ];
+    assert_eq!(rows(&monitor, "storage"), named);
+    assert_eq!(component(&monitor, "storage").probes.iter().map(|probe| probe.name.as_str()).collect::<Vec<_>>(), named);
+    assert_eq!(keys(&monitor), before, "the graph remembers drives by these");
+
+    monitor.ingest(SCHEMA);
+    assert_eq!(rows(&monitor, "storage"), named, "also with a fresh helper");
+    monitor.set_letters(Vec::new());
+    assert_eq!(rows(&monitor, "storage").join("|"), plain);
+}
+
+#[test]
 fn storage_ignores_threshold_sensors_and_shows_the_busiest_drive() {
     let mut monitor = monitor();
     sample(&mut monitor, &[

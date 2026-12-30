@@ -100,6 +100,8 @@
   to the tray.
 - Everything works from the keyboard and with screen readers such as Narrator.
 - Small text is easier to read, and small buttons are easier to hit.
+- Fix: with the screen scaled, such as to 150%, a window on its right or lower part came
+  back in the middle at the next start.
 - Fix: a setting changed right before minimising could be lost.
 
 ## v0.3.4 (2026-12-16)

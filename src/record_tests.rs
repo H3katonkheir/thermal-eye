@@ -8,6 +8,12 @@ impl Row {
         let split = |line: &str| line.split(',').map(str::to_owned).collect::<Vec<_>>();
         split(&self.header).into_iter().zip(split(&self.line)).collect()
     }
+
+    /// The file that these would make.
+    pub fn file(rows: &[Self]) -> String {
+        let lines: String = rows.iter().map(|row| format!("{}\r\n", row.line)).collect();
+        format!("{}\r\n{lines}", rows[0].header)
+    }
 }
 
 /// A folder of its own for a test, which goes when the test is over.
@@ -133,6 +139,25 @@ fn energy_that_cannot_be_read_yet_is_added_later_and_never_written_over() {
 }
 
 #[test]
+fn the_files_of_today_and_yesterday_are_read_back() {
+    let folder = Folder::new("back");
+    let line = |day: Day, header, value| row(day, header, &format!("{day} 12:00,{value}"));
+    let (yesterday, before) = (today().before(1), today().before(2));
+    let rows = vec![
+        line(before, "Time,A C", 1),
+        line(yesterday, "Time,A C", 2),
+        line(today(), "Time,A C", 3),
+        line(today(), "Time,B C", 4),
+    ];
+    folder.disk().write(rows, None);
+    let past = Past::read(&folder.0, today());
+    let value = |day, name| past.cell(Moment { day, minute: 720 }.number(), past.place(name).unwrap())[0];
+    assert!(value(before, "A C").is_nan());
+    assert_eq!([value(yesterday, "A C"), value(today(), "A C"), value(today(), "B C")], [2.0, 3.0, 4.0]);
+    assert_eq!(Past::read(&folder.0.join("none"), today()).minutes().count(), 0);
+}
+
+#[test]
 fn nothing_is_written_without_a_folder() {
     let mut disk = Disk { folder: None, waiting: VecDeque::new(), failing: false, unread: false };
     disk.write(vec![row(today(), "Time,A", "1,1")], Some("{}".into()));
@@ -176,12 +201,12 @@ fn turned_off_only_energy_is_due() {
     let a = history.id("a");
     let mut recorder = Recorder::default();
     recorder.follow(vec![column("A", a)]);
-    record(&mut recorder, &mut history, &[1, 2, 3, 4, 5]);
+    record(&mut recorder, &mut history, &[1, 1]);
     assert!(!recorder.take_due().energy);
-    record(&mut recorder, &mut history, &[6]);
+    record(&mut recorder, &mut history, &[2]);
     let due = recorder.take_due();
     assert!(due.energy && due.rows.is_empty());
-    record(&mut recorder, &mut history, &[6]);
+    record(&mut recorder, &mut history, &[2]);
     assert!(!recorder.take_due().energy);
     recorder.close();
     assert!(recorder.take_due().energy, "not lost when the app closes");

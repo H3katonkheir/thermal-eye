@@ -13,6 +13,8 @@
 - Readings are saved on your PC, a line a minute for 90 days, so that you can look up
   later what a part was doing. **Open folder** next to **Save readings** in Settings shows
   the files, which open in any spreadsheet. The same row turns it off.
+- After a restart, the graph, Max, Min and the **Power** row go on from the saved readings
+  of the last 24 hours, instead of starting from nothing. Single cores do start afresh.
 
 ### Readings
 

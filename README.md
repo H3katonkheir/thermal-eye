@@ -122,9 +122,10 @@ the selected span. Hover over the bar for the figures.
 The span selector, from Live to 24h, controls Max, Min and the graph together. Live has
 no span, so Max and Min are left out. Avg always shows; the others can be turned on or off
 under **Columns** in Settings (Hot and Max are on at first), and the window narrows to
-match. The graph starts again when the app closes. To start it again yourself, click the
-bin after the spans. **Undo** takes its place for ten seconds. To leave out the names at the
-ends of its lines, turn off **Graph labels** in Settings.
+match. After a restart they go on from the [saved readings](#saved-readings), with a gap
+for the time that Thermal Eye was closed. To start again, click the bin after the spans.
+**Undo** takes its place for ten seconds. To leave out the names at the ends of the graph's
+lines, turn off **Graph labels** in Settings.
 
 - **CPU temperature:** Hot and Max include Tctl, the value a Ryzen's fans follow. Avg uses
   only the die sensors, because Tctl can read well above them. Some older Ryzens add up to
@@ -156,8 +157,8 @@ says **GPU only**. Graphics inside the CPU are part of the CPU's figure, and cou
 themselves only while the CPU gives none.
 
 Avg shows the watts right now, Max and Min those of the selected span, and the figure at
-the end is the energy used over that span. Like the graph, that starts again when the app
-closes or you click the bin, and Live leaves it out.
+the end is the energy used over that span. Like the graph, that starts again when you click
+the bin, and Live leaves it out.
 
 Open the row for each part, today, the last 7 and 30 days, and a bar for every day. Those
 count whenever Thermal Eye is running. They carry on after a restart, and the bin leaves
@@ -169,6 +170,12 @@ Thermal Eye writes a line a minute to a file for each day, with every temperatur
 those of single cores, and the usage, power, clocks and fan speeds of each part. A column
 is the average of that minute, and one that ends in `max` the highest. When the PC is off or
 asleep there are no lines, so the last one says when it stopped.
+
+At the start, Thermal Eye reads the last 24 hours back into the graph, Max, Min and the
+**Power** row. What comes back is as precise as the lines: a point a minute, Min is the
+lowest average of a minute, and single cores start afresh. The bin leaves the files alone,
+but what was saved until then no longer comes back. With **Save readings** off, every start
+is a fresh one.
 
 Numbers and columns are written the way your region has them in Windows, which is how Excel
 expects them. A day takes up about half a megabyte, and files go after 90 days. To see

@@ -17,6 +17,7 @@ mod logfile;
 mod logo;
 mod manifest;
 mod model;
+mod past;
 mod record;
 mod theme;
 mod topology;
@@ -101,6 +102,7 @@ fn main() -> eframe::Result {
             if !is_replay {
                 monitor.energy = record::init();
                 monitor.recorder.on = config.keep_readings;
+                monitor.cleared = config.cleared;
                 monitor.recorder.format = record::Format::of_region();
             }
             let monitor = Arc::new(Mutex::new(monitor));

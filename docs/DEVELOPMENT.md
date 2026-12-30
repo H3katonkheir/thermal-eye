@@ -37,6 +37,7 @@ crashes and hangs the helper to see it replaced, and uninstalls to see that noth
 | `src/history.rs` | Time series and statistics |
 | `src/energy.rs` | Energy used by day |
 | `src/record.rs` | Saves readings and energy on disk |
+| `src/past.rs` | Reads the saved readings back at the start |
 | `src/day.rs` | Dates |
 | `src/bridge.rs` | Keeps the helper running, reads its pipe |
 | `src/launcher.rs` | Starts the helper when it runs as administrator |

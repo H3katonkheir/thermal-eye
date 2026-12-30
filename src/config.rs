@@ -84,6 +84,8 @@ pub struct Config {
     pub check_updates: bool,
     /// Keep a line a minute with the readings on disk.
     pub keep_readings: bool,
+    /// The minute in which the history was last cleared, as `Moment` numbers them.
+    pub cleared: Option<i64>,
     /// Notices about the sensors that were closed for good.
     pub dismissed: Vec<String>,
     /// The version last run, so the first run after an update can say so.
@@ -120,6 +122,7 @@ impl Default for Config {
             start_minimized: false,
             check_updates: true,
             keep_readings: true,
+            cleared: None,
             dismissed: Vec::new(),
             seen_version: None,
             position: None,

@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowRect, IsIconic, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -66,7 +67,14 @@ pub fn handle(window: &impl HasWindowHandle) -> Option<isize> {
 /// Guards against a saved position on a monitor that is no longer attached.
 pub fn is_on_screen(position: [f32; 2]) -> bool {
     let corner = POINT { x: position[0] as i32 + 40, y: position[1] as i32 + 20 };
-    !unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONULL) }.is_invalid()
+    // Before there is a window, Windows counts a scaled screen in larger pixels, which
+    // would leave out its right and bottom parts.
+    unsafe {
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let monitor = MonitorFromPoint(corner, MONITOR_DEFAULTTONULL);
+        SetThreadDpiAwarenessContext(before);
+        !monitor.is_invalid()
+    }
 }
 
 /// The window, and the part of its screen that the taskbar leaves free.
@@ -110,4 +118,21 @@ pub fn round_corners(window: &impl HasWindowHandle) {
             size_of_val(&preference) as u32,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+
+    use super::*;
+
+    #[test]
+    fn a_window_can_be_anywhere_on_a_scaled_screen() {
+        // The size in physical pixels, whatever the scaling. Only a scaled screen puts this to the test.
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        assert!(unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool());
+        let corner = [mode.dmPelsWidth as f32 - 60.0, mode.dmPelsHeight as f32 - 60.0];
+        assert!(is_on_screen([0.0, 0.0]) && is_on_screen(corner), "{corner:?}");
+        assert!(!is_on_screen([-30_000.0, 0.0]));
+    }
 }

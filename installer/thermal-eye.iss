@@ -71,7 +71,7 @@ Filename: "{app}\thermal-eye.exe"; Parameters: "--helper --unregister-task"; Fla
 [UninstallDelete]
 ; Inno only removes folders it created, which misses a folder from an older setup.
 Type: dirifempty; Name: "{app}"
-; What the app itself saved: the log, downloaded updates and the settings.
+; What the app itself saved: the log, downloaded updates, readings and the settings.
 Type: filesandordirs; Name: "{localappdata}\ThermalEye"
 Type: filesandordirs; Name: "{userappdata}\ThermalEye"
 

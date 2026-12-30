@@ -26,6 +26,7 @@ crashes and hangs the helper to see it replaced, and uninstalls to see that noth
 | --- | --- |
 | `src/app.rs` | The widget: title bar, notices, graph panel, window size |
 | `src/app_table.rs` | The table, and what an opened row shows |
+| `src/app_power.rs` | The power row, and the energy of each day |
 | `src/app_settings.rs` | The settings panel |
 | `src/graph.rs` | History plot |
 | `src/controls.rs` | Buttons, switches and other things to click |
@@ -33,6 +34,9 @@ crashes and hangs the helper to see it replaced, and uninstalls to see that noth
 | `src/tray.rs` | The temperature in the notification area |
 | `src/model.rs` | Turns the raw sensor list into components |
 | `src/history.rs` | Time series and statistics |
+| `src/energy.rs` | Energy used by day |
+| `src/record.rs` | Saves readings and energy on disk |
+| `src/day.rs` | Dates |
 | `src/bridge.rs` | Keeps the helper running, reads its pipe |
 | `src/launcher.rs` | Starts the helper when it runs as administrator |
 | `src/autostart.rs` | The scheduled task and Start with Windows |
@@ -92,6 +96,8 @@ A few rules keep the look together:
 - **Every sensor has its own limit,** which `src/model.rs` takes from the hardware or its
   maker. Where neither gives one it is `typical`, and the UI says "about". Rows and the tray
   go by the sensor closest to its limit, which is not always the hottest.
+- **A total names what is in it.** The power row says "CPU and GPU only", because most of a PC
+  has no sensor for what it draws.
 - **A notice says what is missing and offers what helps.** What people can do without closes
   for good, and leaves its button beside **Sensor access** in Settings. An update has a line
   of its own, so nothing hides it.

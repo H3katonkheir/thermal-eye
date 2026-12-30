@@ -24,19 +24,21 @@ struct Bucket {
     low: f32,
     high: f32,
     avg: f32,
+    /// Samples behind the average.
+    count: u32,
 }
 
 /// Running low, high and mean over the samples seen so far, ignoring gaps.
 #[derive(Clone, Copy, Default)]
-struct Accumulator {
-    low: Option<f32>,
-    high: Option<f32>,
+pub struct Accumulator {
+    pub low: Option<f32>,
+    pub high: Option<f32>,
     sum: f64,
     count: u32,
 }
 
 impl Accumulator {
-    fn add(&mut self, low: f32, high: f32, avg: f32) {
+    pub fn add(&mut self, low: f32, high: f32, avg: f32) {
         if avg.is_nan() {
             return;
         }
@@ -46,7 +48,7 @@ impl Accumulator {
         self.count += 1;
     }
 
-    fn avg(&self) -> Option<f32> {
+    pub fn avg(&self) -> Option<f32> {
         (self.count > 0).then(|| (self.sum / self.count as f64) as f32)
     }
 }
@@ -87,6 +89,7 @@ impl Series {
                 low: self.open_bucket.low.unwrap_or(f32::NAN),
                 high: self.open_bucket.high.unwrap_or(f32::NAN),
                 avg: self.open_bucket.avg().unwrap_or(f32::NAN),
+                count: self.open_bucket.count,
             });
             self.open_bucket = Accumulator::default();
             self.open_samples = 0;
@@ -132,6 +135,18 @@ impl Series {
             }
         }
         Stats { now: self.latest(), low: total.low, high: total.high, avg: total.avg() }
+    }
+
+    /// All samples of the window added up. With one a second, that makes watts joules.
+    pub fn sum(&self, seconds: u32) -> f64 {
+        if seconds as usize <= FINE_SAMPLES {
+            let samples = self.fine.iter().rev().take(seconds as usize);
+            samples.filter(|sample| !sample.is_nan()).map(|&sample| f64::from(sample)).sum()
+        } else {
+            let buckets = self.coarse.iter().rev().take((seconds / COARSE_SECONDS) as usize);
+            let full: f64 = buckets.filter(|b| b.count > 0).map(|b| f64::from(b.avg) * f64::from(b.count)).sum();
+            full + self.open_bucket.sum
+        }
     }
 
     /// Evenly spaced values across the window, oldest first, `NaN` where there is
@@ -300,6 +315,16 @@ mod tests {
         assert!((stats.avg.unwrap() - 40.0).abs() < 0.1);
         assert_eq!(series.stats(3600).high, Some(40.0));
         assert_eq!(series.stats(3600).low, Some(40.0));
+    }
+
+    #[test]
+    fn sums_leave_out_the_gaps_in_every_window() {
+        let mut series = Series::default();
+        (0..7200).for_each(|i| series.push(if i % 2 == 0 { 100.0 } else { f32::NAN }));
+        series.push(30.0);
+        assert_eq!(series.sum(3), 130.0);
+        assert_eq!(series.sum(3600), 1799.0 * 100.0 + 30.0);
+        assert_eq!(series.sum(6 * 3600), 3600.0 * 100.0 + 30.0);
     }
 
     #[test]

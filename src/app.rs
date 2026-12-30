@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, Context, FontId, Key, Pos2, Rangef, Rect, Response, Role, ScrollArea, Sense, Stroke,
-    StrokeKind, TextureFilter, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel, pos2, vec2,
+    self, Align, Color32, ColorImage, Context, CornerRadius, FontId, Key, Pos2, Rangef, Rect, Response, Role, ScrollArea, Sense,
+    Stroke, StrokeKind, TextureFilter, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, WindowLevel, pos2, vec2,
 };
 
 use crate::bridge::Command;
@@ -17,13 +17,14 @@ use crate::graph::{self, Line, Measure, Plot, Threshold};
 use crate::history::Series;
 use crate::logo;
 use crate::manifest;
-use crate::model::{Closest, Component, Core, Extra, Kind, Limit, Link, Monitor, Row, Unit, UpdateState};
+use crate::model::{Closest, Component, Core, Extra, Kind, Limit, Link, Monitor, POWER, Power, Row, Unit, UpdateState};
+use crate::record;
 use crate::theme::*;
 use crate::tray::Tray;
 use crate::update;
 use crate::window::{self, Place};
 
-pub const INITIAL_HEIGHT: f32 = 300.0;
+pub const INITIAL_HEIGHT: f32 = 344.0;
 
 const NOTICE_H: f32 = 40.0;
 const GRAPH_CONTROLS_H: f32 = 40.0;
@@ -299,6 +300,11 @@ impl ThermalEye {
         monitor.components.iter().filter(|c| !config::contains(hidden, &c.key)).collect()
     }
 
+    /// What the PC draws, if that is known and not hidden.
+    fn visible_power<'m>(&self, monitor: &'m Monitor) -> Option<&'m Power> {
+        known_power(monitor).filter(|_| !config::contains(&self.config.hidden, POWER))
+    }
+
     fn title_bar(&mut self, ui: &mut Ui, grid: &Grid) {
         let compact = self.config.compact;
         let (rect, response) = ui.allocate_exact_size(vec2(grid.width, grid.size.title_h), Sense::DRAG);
@@ -449,7 +455,7 @@ impl ThermalEye {
         let metrics = &self.config.metrics;
         let line = |key: &str, name: &str, color: Color32, measure: Measure, id: usize| {
             let mut points = monitor.history.series(id).points(seconds, columns, measure == Measure::Hot);
-            if measure != Measure::Usage {
+            if matches!(measure, Measure::Avg | Measure::Hot) {
                 points.iter_mut().for_each(|point| *point = Self::degrees(self.config.fahrenheit, *point));
             }
             Line { key: key.to_owned(), name: name.to_owned(), measure, color, points }
@@ -466,14 +472,18 @@ impl ThermalEye {
                 lines.push(metrics.avg.then(|| of(Measure::Avg, component.avg)));
                 lines.push(metrics.high.then(|| of(Measure::Hot, component.high)));
                 lines.push(component.usage.filter(|_| metrics.usage).map(|id| of(Measure::Usage, id)));
+                lines.push(component.power.filter(|_| metrics.power).map(|id| of(Measure::Power, id)));
             }
             for part in component.parts().filter(|part| self.is_graphed(part.key)) {
                 let name = component.name_of(&part);
                 let of = |measure: Measure, id: usize| line(part.key, &name, self.series_color(part.key), measure, id);
                 lines.push(part.temp.zip(single).map(|(id, measure)| of(measure, id)));
                 lines.push(part.usage.filter(|_| metrics.usage).map(|id| of(Measure::Usage, id)));
+                lines.push(part.power.filter(|_| metrics.power).map(|id| of(Measure::Power, id)));
             }
         }
+        let total = self.visible_power(monitor).filter(|_| metrics.power && self.is_graphed(POWER));
+        lines.push(total.map(|power| line(POWER, power::TOGETHER, POWER_COLOR, Measure::Power, power.total)));
         lines.into_iter().flatten().collect()
     }
 
@@ -510,16 +520,25 @@ impl ThermalEye {
         thresholds
     }
 
+    /// Power makes the graph taller instead of taking room from the rest of it.
+    fn plot_height(&self, monitor: &Monitor) -> f32 {
+        let metrics = &self.config.metrics;
+        let others = metrics.avg || metrics.high || metrics.usage;
+        let extra = metrics.power && others && known_power(monitor).is_some();
+        GRAPH_PLOT_H + if extra { graph::EXTRA_LANE_H } else { 0.0 }
+    }
+
     fn graph_panel(&mut self, ui: &mut Ui, grid: &Grid, monitor: &Monitor) {
         let (controls, _) = ui.allocate_exact_size(vec2(grid.width, GRAPH_CONTROLS_H), Sense::hover());
         ui.painter().rect_filled(controls, 0.0, WELL);
         let mut x = controls.left() + 12.0;
-        for measure in Measure::ALL {
+        for measure in Measure::ALL.into_iter().filter(|measure| *measure != Measure::Power || known_power(monitor).is_some()) {
             let metrics = &mut self.config.metrics;
             let on = match measure {
                 Measure::Avg => &mut metrics.avg,
                 Measure::Hot => &mut metrics.high,
                 Measure::Usage => &mut metrics.usage,
+                Measure::Power => &mut metrics.power,
             };
             let width = 40.0 + text_width(ui, measure.title(), &strong(SMALL));
             let rect = Rect::from_min_size(pos2(x, controls.bottom() - 30.0), vec2(width, 26.0));
@@ -529,16 +548,16 @@ impl ThermalEye {
             x += width + 4.0;
         }
 
-        let (rect, _) = ui.allocate_exact_size(vec2(grid.width, GRAPH_PLOT_H), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(grid.width, self.plot_height(monitor)), Sense::hover());
         ui.painter().rect_filled(rect, 0.0, WELL);
         let seconds = self.config.window_seconds.max(LEAST_GRAPH_SECONDS);
         let metrics = &self.config.metrics;
         let plot = Plot {
             lines: self.graph_lines(monitor, seconds, rect.width() as usize),
-            hint: if metrics.avg || metrics.high || metrics.usage {
+            hint: if metrics.avg || metrics.high || metrics.usage || metrics.power {
                 "Click the circle at the end of a row to put it on the graph."
             } else {
-                "Turn on Avg, Hot or Usage to see their lines."
+                "Turn on Avg, Hot, Usage or Power to see their lines."
             },
             thresholds: self.graph_thresholds(monitor, seconds),
             fahrenheit: self.config.fahrenheit,
@@ -625,7 +644,7 @@ impl ThermalEye {
             grid.size.title_h + BOTTOM_PAD,
             NOTICE_H * notices.iter().flatten().count() as f32,
             if settings { 0.0 } else { grid.size.header_h },
-            if graph { GRAPH_CONTROLS_H + GRAPH_PLOT_H } else { 0.0 },
+            if graph { GRAPH_CONTROLS_H + self.plot_height(&monitor) } else { 0.0 },
             if tip { GRAPH_TIP_H } else { 0.0 },
         ]
         .iter()
@@ -699,9 +718,16 @@ impl eframe::App for ThermalEye {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
+        self.monitor.lock().unwrap().recorder.close();
+        record::store(&self.monitor);
         // Removes the icon now: one left behind lingers until the mouse passes over it.
         self.tray = None;
     }
+}
+
+/// What the PC draws, once a reading has come in.
+fn known_power(monitor: &Monitor) -> Option<&Power> {
+    monitor.power.as_ref().filter(|power| monitor.history.series(power.total).has_data())
 }
 
 /// A message across the top of the window, and the button that deals with it.
@@ -817,6 +843,9 @@ fn update_notice(monitor: &Monitor, just_updated: bool) -> Option<Notice> {
         _ => None,
     }
 }
+
+#[path = "app_power.rs"]
+mod power;
 
 #[path = "app_table.rs"]
 mod table;

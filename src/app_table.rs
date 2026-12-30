@@ -4,17 +4,17 @@ use eframe::egui::accesskit::Action;
 
 use super::*;
 
-const SENSOR_H: f32 = 26.0;
+pub(super) const SENSOR_H: f32 = 26.0;
 const CORES_PER_LINE: usize = 8;
 const CORE_GAP: f32 = 4.0;
 const CORE_TEXT_H: f32 = 13.5;
 const EXTRA_COLUMNS: usize = 3;
 const EXTRA_H: f32 = 20.0;
 /// Room above and below what an opened row shows.
-const OPENED_TOP: f32 = 6.0;
-const OPENED_BOTTOM: f32 = 8.0;
+pub(super) const OPENED_TOP: f32 = 6.0;
+pub(super) const OPENED_BOTTOM: f32 = 8.0;
 /// Between a name and the first temperature.
-const NAME_GAP: f32 = 10.0;
+pub(super) const NAME_GAP: f32 = 10.0;
 /// Between the two lines of a column's heading.
 const HEAD_LINE: f32 = 12.0;
 
@@ -31,6 +31,11 @@ pub(super) enum Item<'a> {
     /// The cores of a die, and how tall each is.
     Cores(&'a [Core], f32),
     Extras(Vec<(String, String)>),
+    Power(&'a Power),
+    /// What each part draws, under a heading, and how tall that is.
+    PowerParts(&'a Power, f32),
+    /// What was used on each of the last days.
+    Days(&'a Power),
     Space(f32),
 }
 
@@ -41,8 +46,37 @@ impl Item<'_> {
             Item::Sensor(_) => SENSOR_H,
             Item::Cores(cores, height) => cores.len().div_ceil(CORES_PER_LINE) as f32 * (height + CORE_GAP),
             Item::Extras(values) => values.len().div_ceil(EXTRA_COLUMNS) as f32 * EXTRA_H,
+            Item::Power(_) => grid.size.row_h,
+            Item::PowerParts(_, height) => *height,
+            Item::Days(_) => power::DAYS_H,
             Item::Space(height) => *height,
         }
+    }
+}
+
+/// A row that may open to show more.
+pub(super) struct OpenRow {
+    pub(super) response: Response,
+    expandable: bool,
+    open: bool,
+}
+
+impl OpenRow {
+    fn toggle(&self) -> Action {
+        if self.open { Action::Collapse } else { Action::Expand }
+    }
+
+    /// Says the row to screen readers. Comes last, to go over what is on the row.
+    pub(super) fn finish(&self, ui: &Ui, words: &str) {
+        let response = &self.response;
+        describe(response, if self.expandable { Role::Button } else { Role::Label }, words, None);
+        if self.expandable {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_expanded(self.open);
+                node.add_action(self.toggle());
+            });
+        }
+        focus_ring(ui, response, response.rect.shrink(1.0), 4.0);
     }
 }
 
@@ -75,6 +109,7 @@ impl ThermalEye {
             items.extend(extras(monitor, &component.extras));
             items.push(Item::Space(OPENED_BOTTOM));
         }
+        items.extend(self.power_items(monitor));
         items
     }
 
@@ -82,11 +117,16 @@ impl ThermalEye {
         if let Item::Component(component) = item {
             return self.component_row(ui, grid, monitor, component);
         }
+        if let Item::Power(power) = item {
+            return self.power_row(ui, grid, monitor, power);
+        }
         // The rest is what an opened row shows, sunk below it.
         let (rect, response) = ui.allocate_exact_size(vec2(grid.width, item.height(grid)), Sense::hover());
         ui.painter().rect_filled(rect, 0.0, WELL);
         match item {
-            Item::Component(_) | Item::Space(_) => {}
+            Item::Component(_) | Item::Power(_) | Item::Space(_) => {}
+            Item::PowerParts(power, _) => self.power_parts(ui, grid, monitor, rect, power),
+            Item::Days(power) => power::days(ui, grid, monitor, rect, power),
             Item::Sensor(sensor) => self.sensor_row(ui, grid, monitor, &response, sensor),
             Item::Cores(cores, height) => self.core_map(ui, grid, monitor, rect, cores, *height),
             Item::Extras(values) => {
@@ -145,7 +185,7 @@ impl ThermalEye {
     }
 
     /// What a column shows of a sensor, or of a figure over several.
-    fn reading(&self, monitor: &Monitor, reading: Reading, id: usize) -> Option<f32> {
+    pub(super) fn reading(&self, monitor: &Monitor, reading: Reading, id: usize) -> Option<f32> {
         let stats = monitor.stats(id, self.config.window_seconds);
         match reading {
             Reading::Avg | Reading::Hot | Reading::Cool => stats.now,
@@ -168,14 +208,41 @@ impl ThermalEye {
         (value, whole.or(heat).unwrap_or(Heat::Normal))
     }
 
+    /// Makes room for a row that opens to show more, and opens or closes it when asked.
+    pub(super) fn open_row(&mut self, ui: &mut Ui, grid: &Grid, key: &str, expandable: bool) -> OpenRow {
+        let size = grid.size;
+        let open = config::contains(&self.config.expanded, key);
+        let row = OpenRow {
+            response: ui
+                .allocate_exact_size(vec2(grid.width, size.row_h), if expandable { Sense::click() } else { Sense::hover() })
+                .1,
+            expandable,
+            open,
+        };
+        let (rect, response) = (row.response.rect, &row.response);
+        if response.contains_pointer() {
+            self.pointed = Some(key.to_owned());
+        }
+        if expandable {
+            if response.hovered() {
+                ui.painter().rect_filled(rect, 0.0, HOVER);
+            }
+            // A screen reader asks for this by name, which egui doesn't count as a click.
+            if response.clicked() || ui.input(|input| input.has_accesskit_action_request(response.id, row.toggle())) {
+                config::toggle(&mut self.config.expanded, key);
+            }
+            let chevron = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
+            let place = pos2(rect.left() + size.name / 2.0, rect.top() + size.baseline - size.title * 0.35);
+            glyph(ui.painter(), place, chevron, 9.0, MUTED);
+        }
+        row
+    }
+
     fn component_row(&mut self, ui: &mut Ui, grid: &Grid, monitor: &Monitor, component: &Component) {
         let size = grid.size;
         let compact = self.config.compact;
-        let expandable = !compact && component.has_details();
-        let open = config::contains(&self.config.expanded, &component.key);
-        let toggle = if open { Action::Collapse } else { Action::Expand };
-        let sense = if expandable { Sense::click() } else { Sense::hover() };
-        let (rect, response) = ui.allocate_exact_size(vec2(grid.width, size.row_h), sense);
+        let row = self.open_row(ui, grid, &component.key, !compact && component.has_details());
+        let rect = row.response.rect;
         let x = |x: f32| rect.left() + x;
         let strips = Rangef::point(rect.top() + size.strips_y).expand(size.strip_h / 2.0);
 
@@ -185,21 +252,6 @@ impl ThermalEye {
             let limit = Self::format_limit(self.config.fahrenheit, sensor.limit);
             (sensor.probe.name.as_str(), format!(" at {}, {limit}", self.temp(sensor.celsius)), Heat::of_trouble(&sensor).color())
         });
-
-        if response.contains_pointer() {
-            self.pointed = Some(component.key.clone());
-        }
-        if expandable {
-            if response.hovered() {
-                ui.painter().rect_filled(rect, 0.0, HOVER);
-            }
-            // A screen reader asks for this by name, which egui doesn't count as a click.
-            if response.clicked() || ui.input(|input| input.has_accesskit_action_request(response.id, toggle)) {
-                config::toggle(&mut self.config.expanded, &component.key);
-            }
-            let chevron = if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
-            glyph(ui.painter(), pos2(x(size.name / 2.0), rect.top() + size.baseline - size.title * 0.35), chevron, 9.0, MUTED);
-        }
 
         let line = rect.top() + size.baseline;
         let title = write(ui.painter(), pos2(x(size.name), line), Align::Min, &component.title, strong(size.title), TEXT);
@@ -260,14 +312,7 @@ impl ThermalEye {
         if let Some((name, numbers, _)) = &warning {
             words.push_str(&format!(". {name}{numbers}"));
         }
-        describe(&response, if expandable { Role::Button } else { Role::Label }, &words, None);
-        if expandable {
-            ui.ctx().accesskit_node_builder(response.id, |node| {
-                node.set_expanded(open);
-                node.add_action(toggle);
-            });
-        }
-        focus_ring(ui, &response, rect.shrink(1.0), 4.0);
+        row.finish(ui, &words);
     }
 
     /// A row in words, for screen readers.
@@ -355,7 +400,7 @@ impl ThermalEye {
     }
 
     /// The circle at the end of a row that puts it on the graph.
-    fn graph_dot(&mut self, ui: &Ui, grid: &Grid, rect: Rect, key: &str, name: &str, color: Color32) {
+    pub(super) fn graph_dot(&mut self, ui: &Ui, grid: &Grid, rect: Rect, key: &str, name: &str, color: Color32) {
         if !self.config.graph_open || self.config.compact {
             return;
         }
@@ -379,6 +424,10 @@ impl ThermalEye {
 
     fn toggle_graphed(&mut self, key: &str) {
         config::toggle_place(&mut self.config.graphed, key);
+        // Its only line is one of power.
+        if key == POWER && self.is_graphed(key) {
+            self.config.metrics.power = true;
+        }
         // Using one shows the tip has done its job.
         self.config.graph_tip_dismissed = true;
     }
@@ -488,7 +537,7 @@ fn percent(usage: f32) -> String {
 }
 
 /// Where a reading would be.
-fn missing(ui: &Ui, pos: Pos2) {
+pub(super) fn missing(ui: &Ui, pos: Pos2) {
     figure(ui.painter(), pos, "—", body(MEDIUM), MUTED);
 }
 

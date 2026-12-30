@@ -5,8 +5,10 @@ mod autostart;
 mod bridge;
 mod config;
 mod controls;
+mod day;
 mod diagnostics;
 mod driver;
+mod energy;
 mod graph;
 mod history;
 mod launcher;
@@ -14,6 +16,7 @@ mod logfile;
 mod logo;
 mod manifest;
 mod model;
+mod record;
 mod theme;
 mod topology;
 mod tray;
@@ -90,7 +93,13 @@ fn main() -> eframe::Result {
             }
 
             let ctx = creation.egui_ctx.clone();
-            let monitor = Arc::new(Mutex::new(Monitor::new(Topology::read())));
+            let mut monitor = Monitor::new(Topology::read());
+            // A replay is not of this PC, or not of now.
+            if replay.is_none() {
+                monitor.energy = record::init();
+                monitor.recorder.on = config.keep_readings;
+            }
+            let monitor = Arc::new(Mutex::new(monitor));
             let elevation = if flag("--no-elevate") {
                 Elevation::None
             } else if config.asks_for_access() {

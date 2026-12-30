@@ -1,5 +1,7 @@
 //! The few window behaviours that need Win32 directly.
 
+use std::ffi::OsStr;
+
 use eframe::egui::{Rect, pos2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT};
@@ -36,8 +38,13 @@ pub fn claim_single_instance() -> bool {
 }
 
 pub fn open_url(url: &str) {
-    let url = HSTRING::from(url);
-    let _ = unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) };
+    open(url.as_ref());
+}
+
+/// Opens a page in the browser, or a folder in Explorer.
+pub fn open(target: &OsStr) {
+    let target = HSTRING::from(target);
+    let _ = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
 }
 
 fn hwnd(window: &impl HasWindowHandle) -> Option<HWND> {

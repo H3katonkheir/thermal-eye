@@ -59,6 +59,9 @@ pub const SERIES: [Color32; 8] = [
     Color32::from_rgb(0xbc, 0xf5, 0x9c),
 ];
 
+/// The line for what all parts draw together, which belongs to none of them.
+pub const POWER_COLOR: Color32 = TEXT;
+
 /// Graph colours, picked so that any two stay apart with every kind of colour
 /// vision, which takes different lightness as well as hue. None is near amber or
 /// red, which are kept for warnings.

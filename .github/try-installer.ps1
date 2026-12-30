@@ -56,9 +56,15 @@ try {
     Wait-Log 'Starting sensor helper: scheduled task' 30
     Wait-Log 'admin=true' 60
 
-    # The helper crashes.
+    # The helper crashes, while another program keeps the lock on the memory's bus to itself.
+    # The memory only comes in once that is free, and nothing else waits for it.
+    $lock = [Threading.Mutex]::new($false, 'Global\Access_SMBUS.HTP.Method')
+    [void]$lock.WaitOne()
     Stop-Process -Name thermal-eye-sensors -Force
-    Wait-Log 'admin=true' 60
+    Wait-Log 'Looking for memory sensors takes more than 30 seconds' 60
+    Wait-Log 'admin=true' 10
+    $lock.ReleaseMutex()
+    Wait-Log 'admin=true' 10
 
     # The helper hangs.
     Add-Type -Namespace Windows -Name Native -MemberDefinition `

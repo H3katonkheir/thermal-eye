@@ -121,7 +121,8 @@ the selected span. Hover over the bar for the figures.
 The span selector, from Live to 24h, controls Max, Min and the graph together. Live has
 no span, so Max and Min are left out. Avg always shows; the others can be turned on or off
 under **Columns** in Settings (Hot and Max are on at first), and the window narrows to
-match. The graph starts again when the app closes. To start it again yourself, click the bin after the spans. **Undo** takes its place for ten seconds.
+match. The graph starts again when the app closes. To start it again yourself, click the
+bin after the spans. **Undo** takes its place for ten seconds.
 
 - **CPU temperature:** Hot and Max include Tctl, the value a Ryzen's fans follow. Avg uses
   only the die sensors, because Tctl can read well above them. Some older Ryzens add up to
@@ -164,11 +165,12 @@ those of single cores, and the usage, power, clocks and fan speeds of each part.
 is the average of that minute, and one that ends in `max` the highest. When the PC is off or
 asleep there are no lines, so the last one says when it stopped.
 
-A day takes up less than half a megabyte, and files go after 90 days. To see them, click
-**Open folder** next to **Save readings** in Settings, or turn it off there. The folder is
-`%LOCALAPPDATA%\ThermalEye\history`. It also holds `energy.json`, the energy of each day for
-a year. That is kept with **Save readings** off too: to start it again, close Thermal Eye and
-delete the file.
+Numbers and columns are written the way your region has them in Windows, which is how Excel
+expects them. A day takes up about half a megabyte, and files go after 90 days. To see
+them, click **Open folder** next to **Save readings** in Settings, or turn it off there.
+The folder is `%LOCALAPPDATA%\ThermalEye\history`. It also holds `energy.json`, the energy
+of each day for a year. That is kept with **Save readings** off too: to start it again,
+close Thermal Eye and delete the file.
 
 ### Where the limits come from
 
@@ -232,8 +234,8 @@ Turn off **Check for updates** in Settings and it connects to nothing. Setup get
 from GitHub as well, unless you untick it. Buttons such as **What's new** and **Get PawnIO**
 open a page in your browser, and only when you click them.
 
-Settings, the log and saved readings stay on your PC. The details for a problem report only leave it if you
-paste them somewhere yourself.
+Settings, the log and saved readings stay on your PC. The details for a problem report
+only leave it if you paste them somewhere yourself.
 
 ## Code signing policy
 

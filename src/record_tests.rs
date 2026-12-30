@@ -1,3 +1,5 @@
+use std::os::windows::fs::OpenOptionsExt;
+
 use super::*;
 
 impl Row {
@@ -31,7 +33,7 @@ impl Folder {
     }
 
     fn disk(&self) -> Disk {
-        Disk { folder: Some(self.0.clone()), waiting: VecDeque::new(), failing: false }
+        Disk { folder: Some(self.0.clone()), waiting: VecDeque::new(), failing: false, unread: false }
     }
 }
 
@@ -77,7 +79,6 @@ fn old_files_go_and_anything_else_stays() {
 
 #[test]
 fn lines_wait_while_their_file_is_taken() {
-    use std::os::windows::fs::OpenOptionsExt;
     let folder = Folder::new("taken");
     let mut disk = folder.disk();
     disk.write(vec![row(today(), "Time,A", "1,1")], None);
@@ -99,17 +100,41 @@ fn energy_comes_back_and_a_broken_file_is_put_aside() {
     energy.add(today(), "cpu", 250.0);
     folder.disk().write(Vec::new(), Some(energy.to_json()));
     folder.disk().write(Vec::new(), Some(energy.to_json()));
-    assert_eq!(read_energy(&folder.0).on(today()), 250.0);
+    assert_eq!(read_energy(&folder.0).unwrap().on(today()), 250.0);
     assert_eq!(folder.names(), [ENERGY]);
 
     fs::write(folder.0.join(ENERGY), "{\"2026-12").unwrap();
-    assert_eq!(read_energy(&folder.0).on(today()), 0.0);
+    assert_eq!(read_energy(&folder.0).unwrap().on(today()), 0.0);
     assert_eq!(folder.read("energy.old.json"), "{\"2026-12");
 }
 
 #[test]
+fn energy_that_cannot_be_read_yet_is_added_later_and_never_written_over() {
+    let folder = Folder::new("unread");
+    let mut before = Energy::default();
+    before.add(today(), "cpu", 250.0);
+    folder.disk().write(Vec::new(), Some(before.to_json()));
+
+    let taken = OpenOptions::new().read(true).share_mode(0).open(folder.0.join(ENERGY)).unwrap();
+    let mut disk = Disk { unread: true, ..folder.disk() };
+    assert!(disk.earlier().is_none());
+    let mut since = Energy::default();
+    since.add(today(), "cpu", 1.0);
+    disk.write(vec![row(today(), "Time,A", "1,1")], Some(since.to_json()));
+    assert!(disk.failing && disk.unread);
+    assert_eq!(folder.read("2026-12-30.csv"), "Time,A\r\n1,1\r\n", "the rest goes on");
+    drop(taken);
+    assert_eq!(read_energy(&folder.0).unwrap().on(today()), 250.0);
+
+    since.merge(disk.earlier().unwrap());
+    assert!(disk.earlier().is_none(), "once is enough");
+    disk.write(Vec::new(), Some(since.to_json()));
+    assert_eq!(read_energy(&folder.0).unwrap().on(today()), 251.0);
+}
+
+#[test]
 fn nothing_is_written_without_a_folder() {
-    let mut disk = Disk { folder: None, waiting: VecDeque::new(), failing: false };
+    let mut disk = Disk { folder: None, waiting: VecDeque::new(), failing: false, unread: false };
     disk.write(vec![row(today(), "Time,A", "1,1")], Some("{}".into()));
     assert!(disk.waiting.is_empty() && !disk.failing);
 }
@@ -167,4 +192,22 @@ fn drives_of_the_same_model_get_a_number_and_commas_are_quoted() {
     let mut recorder = Recorder::default();
     recorder.follow(vec![column("Disk", 0), column("Disk", 0), column("Disk", 0), column("A, B", 0)]);
     assert_eq!(recorder.header, "Time,Disk C,Disk (2) C,Disk (3) C,\"A, B C\"");
+}
+
+#[test]
+fn lines_are_written_as_the_region_has_them() {
+    let format = |separator: &str, decimal: &str| Format::new(Some(separator.into()), Some(decimal.into()));
+    assert_eq!(Format::new(None, None), format(",", "."));
+    assert_eq!(format(",", ","), format(";", ","));
+    assert!(!Format::of_region().separator.is_empty());
+
+    let mut history = History::default();
+    let a = history.id("a");
+    let precise = |name| Column { peak: true, decimals: 1, ..column(name, a) };
+    let mut recorder = Recorder { on: true, format: format(";", ","), ..Recorder::default() };
+    recorder.follow(vec![precise("A, B"), precise("C; D")]);
+    record(&mut recorder, &mut history, &[1, 2]);
+    let row = recorder.take_due().rows.remove(0);
+    assert_eq!(row.header, "Time;A, B C;A, B C max;\"C; D C\";\"C; D C max\"");
+    assert_eq!(row.line, "2026-12-30 00:01;40,0;40,0;40,0;40,0");
 }

@@ -700,8 +700,21 @@ fn graphics_inside_the_processor_do_not_count_twice() {
         let total = monitor.power.as_ref().unwrap().total;
         assert_eq!(monitor.latest(total), Some(260.0), "{name}");
         let day = Day::new(2026, 12, 30);
-        assert_eq!(monitor.energy.of(day, "gpu0"), 0.0, "{name}");
-        assert!((monitor.energy.of(day, "gpu1") - 200.0 / 60.0).abs() < 0.01, "{name}");
+        assert_eq!(monitor.energy.of(day, name), 0.0, "{name}");
+        assert!((monitor.energy.of(day, card.1) - 200.0 / 60.0).abs() < 0.01, "{name}");
+    }
+}
+
+#[test]
+fn cards_and_graphics_inside_the_processor_are_told_apart_by_name() {
+    for name in ["AMD Radeon(TM) Graphics", "AMD Radeon 780M Graphics", "AMD Radeon(TM) RX Vega 11 Graphics", "AMD Radeon(TM) Vega 8 Graphics"] {
+        assert!(is_inside_cpu(name), "{name}");
+    }
+    for name in [
+        "Radeon (TM) RX 480 Graphics", "Radeon(TM) RX 460 Graphics", "Radeon (TM) Pro WX 7100 Graphics", "Radeon RX 580 Series",
+        "AMD Radeon RX 9070 XT", "Radeon RX Vega",
+    ] {
+        assert!(!is_inside_cpu(name), "{name}");
     }
 }
 
@@ -713,13 +726,13 @@ fn graphics_inside_the_processor_count_while_it_says_nothing() {
     seconds_of(&mut monitor, 3600 + CPU_SILENT, Some(0.0), &[15.0]);
     let total = monitor.power.as_ref().unwrap().total;
     assert_eq!(monitor.latest(total), Some(15.0));
-    let used = monitor.energy.of(day, "gpu0");
+    let used = monitor.energy.of(day, "AMD Radeon 780M Graphics");
     assert!((used - 15.0).abs() < 0.01, "{used}");
 
     // The driver came along.
     seconds_of(&mut monitor, 1, Some(60.0), &[15.0]);
     assert_eq!(monitor.latest(total), Some(60.0));
-    assert_eq!(monitor.energy.of(day, "gpu0"), used);
+    assert_eq!(monitor.energy.of(day, "AMD Radeon 780M Graphics"), used);
 
     // A processor without such a sensor is not waited for.
     let schema = r#"{"t":"schema","admin":false,"hardware":[{"id":"/gpu-amd/0","name":"AMD Radeon 780M Graphics","type":"GpuAmd"}],
@@ -729,6 +742,20 @@ fn graphics_inside_the_processor_count_while_it_says_nothing() {
     monitor.ingest(schema.as_bytes());
     monitor.apply_values(&[Some(50.0), Some(15.0)], Instant::now(), Moment { day, minute: 0 });
     assert_eq!(monitor.latest(monitor.power.as_ref().unwrap().total), Some(15.0));
+}
+
+#[test]
+fn a_card_keeps_its_energy_when_another_is_taken_out() {
+    let card = |id, name| (id, name, "GpuNvidia", &["GPU Package"][..]);
+    let meters = |cards: &[_]| {
+        let power = with_power("Some CPU", cards).power.unwrap();
+        power.parts.into_iter().map(|part| part.meter).collect::<Vec<_>>()
+    };
+    let [old, new] = ["NVIDIA GeForce GTX 1080", "NVIDIA GeForce RTX 4070"];
+    assert_eq!(meters(&[card("/gpu-nvidia/0", old), card("/gpu-nvidia/1", new)]), ["cpu", old, new]);
+    assert_eq!(meters(&[card("/gpu-nvidia/0", new)]), ["cpu", new]);
+    let twins = [card("/gpu-nvidia/0", new), card("/gpu-nvidia/1", new)];
+    assert_eq!(meters(&twins), ["cpu", new, "NVIDIA GeForce RTX 4070 (2)"]);
 }
 
 #[test]
@@ -762,8 +789,8 @@ fn a_minute_goes_on_record_as_one_line_with_every_part() {
     let row = row.cells();
     let cell = |name: &str| row.iter().find(|(header, _)| header == name).unwrap_or_else(|| panic!("no {name} in {row:?}")).1.as_str();
     assert_eq!(cell("Time"), "2026-12-30 14:05");
-    assert_eq!((cell("CPU Tctl C"), cell("CPU Tctl C max")), ("60.0", "60"));
-    assert_eq!((cell("CPU W"), cell("CPU W max")), ("101.7", "200"));
+    assert_eq!((cell("CPU Tctl C"), cell("CPU Tctl C max")), ("60.0", "60.0"));
+    assert_eq!((cell("CPU W"), cell("CPU W max")), ("101.7", "200.0"));
     assert_eq!(cell("Storage WDC WD40EZRX-00SPEB0 C"), "35.0");
     assert_eq!(cell("GPU W"), "", "a gap stays a gap");
     assert!(row.len() < 100 && !row.iter().any(|(name, _)| name.contains("Core 1")), "single cores would be too much");

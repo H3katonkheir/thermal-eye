@@ -1683,7 +1683,7 @@ fn release_notes_point_at_the_running_version() {
 fn used(monitor: &mut Monitor, ago: i32, cpu: f64, gpu: f64) {
     let day = Moment::now().day.before(ago);
     monitor.energy.add(day, "cpu", cpu);
-    monitor.energy.add(day, "gpu0", gpu);
+    monitor.energy.add(day, "AMD Radeon RX 9070 XT", gpu);
 }
 
 #[test]
@@ -1740,7 +1740,7 @@ fn an_opened_power_row_shows_each_part_and_the_days() {
 
     // A card that was taken out still counts, in the bars like in the totals.
     let day = Moment::now().day;
-    widget.after(|monitor| monitor.energy.add(day, "gpu1", 60.0));
+    widget.after(|monitor| monitor.energy.add(day, "AMD Radeon RX 580", 60.0));
     widget.frame(Vec::new());
     assert!(widget.shows_part("GPU 840 Wh\nNo longer in the PC 60 Wh\nTogether 1.30 kWh"), "{:?}", widget.drawn);
 

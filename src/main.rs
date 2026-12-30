@@ -99,6 +99,7 @@ fn main() -> eframe::Result {
             if replay.is_none() {
                 monitor.energy = record::init();
                 monitor.recorder.on = config.keep_readings;
+                monitor.recorder.format = record::Format::of_region();
             }
             let monitor = Arc::new(Mutex::new(monitor));
             let elevation = if flag("--no-elevate") {

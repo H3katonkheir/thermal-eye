@@ -46,7 +46,7 @@ const DRIVER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Readings older than this no longer count as current. The helper sends some every second.
 const STALE: Duration = Duration::from_secs(15);
 /// A helper this quiet is stuck. It has to be this long because the helper looks for the
-/// hardware before its first line, and waits for each hard disk to spin up after sleep.
+/// hardware before its first line, and hard disks may have to spin up for that.
 const STUCK_MS: u32 = 120_000;
 /// After a failure, a fresh helper starts by itself a few times, so that a crash does
 /// not leave the widget dark until someone clicks Reconnect.
